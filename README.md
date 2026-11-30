@@ -1,5 +1,7 @@
 # 拾音 · Music Core
 
+[![CI](https://github.com/qnzcbx/music-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/qnzcbx/music-core/actions/workflows/ci.yml)
+
 Music Core 是一个在本机运行的音乐客户端。你可以在同一个界面搜索酷我、QQ 音乐、网易云音乐和咪咕，在线播放、看同步歌词，也可以选择音质下载。启用本机模式后，还可以管理和播放电脑上的音乐文件。
 
 - **听歌**。加入播放队列，边听边看同步歌词。
@@ -17,7 +19,7 @@ Music Core 是一个在本机运行的音乐客户端。你可以在同一个界
 
 ### 首次安装
 
-准备 Python 3.10、Node.js 22.x（建议 22.12 或更新）和 pnpm。下面的命令从项目根目录执行，只安装依赖，不启动服务。
+准备 Python 3.10、Node.js 22.x（至少 22.13）和 pnpm 11.1.2。下面的命令从项目根目录执行，只安装依赖，不启动服务。
 
 ```bash
 cd server

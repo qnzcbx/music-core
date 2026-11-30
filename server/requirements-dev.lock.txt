@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # 本次 Windows Python 3.10 环境快照，含可选浏览器验收依赖
 Pygments==2.21.0
 annotated-doc==0.0.5

@@ -7,7 +7,7 @@ Windows 快速启动、第一次安装依赖和双击入口见[项目 README](..
 
 | 工具 | 建议 |
 | --- | --- |
-| Node.js | 使用 22.x，建议 22.12 或更新，以覆盖前端开发和测试。 |
+| Node.js | 使用 22.x（至少 22.13）。CI 使用 22.22.2。 |
 | pnpm | 优先使用项目已验证的 11.1.2。安装依赖时使用 `pnpm install --frozen-lockfile`，不要删除或重建锁文件来绕过安装错误。 |
 | Python | 3.10 或更新。Windows 的 `server/requirements-dev.lock.txt` 是 Python 3.10 的开发依赖快照，不用于 macOS / Linux。 |
 | FFmpeg / FFprobe | 仅在需要转码或专项媒体验证时安装。搜索、播放和原格式下载不依赖它们。 |
@@ -63,6 +63,8 @@ Windows 上，Uvicorn 的 `--reload` 开发模式可能不支持启动 FFmpeg �
 
 ## 检查与回归
 
+- 推送到 `main` 或向 `main` 发起 Pull Request 时，[GitHub Actions 的 CI](https://github.com/qnzcbx/music-core/actions/workflows/ci.yml) 会自动运行 Web、Python 和 Rust／Tauri 检查。手动运行时，在工作流页面选择 **Run workflow** 和目标分支。查看失败原因时，打开对应运行记录，展开失败的 Job 和步骤日志。
+- CI 在 Windows x64 上执行自动化测试、前端构建和 Tauri Release 编译。桌面编译使用 `--no-bundle`，交付安装包和实际媒体播放另行验收。
 - 后端在 `server/` 运行 `python -m pytest`，使用安装依赖时的虚拟环境。Windows Git Bash 可直接用 `./.venv/Scripts/python.exe -m pytest`。
 - 前端在 `web/` 运行 `pnpm test` 和 `pnpm build`。构建已包含类型检查，只检查类型时运行 `pnpm typecheck`。
 - 仅在跑浏览器专项时安装浏览器依赖和 Chromium。macOS / Linux 可在虚拟环境中运行 `python -m pip install -e ".[browser]"` 与 `python -m playwright install chromium`。长期脚本和运行条件见[后端专用说明](../../server/README.md)。
