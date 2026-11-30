@@ -118,9 +118,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut history =
             History::open(dir.path().join("music-core.sqlite3"), dir.path().to_owned()).unwrap();
-        let path = dir.path().join("audio.mp3");
+        // 此 fixture 按 ID 查找，登记时使用与查询 ID 一致的规范化路径。
+        let path = dir.path().canonicalize().unwrap().join("audio.mp3");
         std::fs::write(&path, b"sample").unwrap();
         let id = local_library::path_key(&path);
+        add_download(&mut history, path);
+        (dir, history, id)
+    }
+
+    fn add_download(history: &mut History, path: PathBuf) {
         history
             .add(SavedDownload {
                 id: "download".into(),
@@ -134,7 +140,39 @@ mod tests {
                 source_preserved: false,
             })
             .unwrap();
-        (dir, history, id)
+    }
+
+    #[test]
+    fn library_path_hint_resolves_the_saved_spelling_without_changing_identity_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        // 重复分隔符稳定重现同一文件的两种路径拼写，不依赖 8.3 短文件名设置。
+        let path = PathBuf::from(format!(
+            r"{}\\audio.mp3",
+            root.strip_prefix(r"\\?\").unwrap_or(root)
+        ));
+        std::fs::write(&path, b"sample").unwrap();
+        let id = local_library::path_key(&path);
+        assert_ne!(local_library::key(&path), id);
+        let mut history = History::open(dir.path().join("music-core.sqlite3"), dir.path().to_owned())
+            .unwrap();
+        add_download(&mut history, path.clone());
+
+        assert_eq!(
+            Target::resolve(&history, &id, None, &[]),
+            Err("saved_file_missing".into())
+        );
+        let target = Target::resolve(&history, &id, Some(&path), &[]).unwrap();
+        assert_eq!(target.path.as_os_str(), path.as_os_str());
+        assert_eq!(target.records, ["download"]);
+        assert_eq!(
+            target.identity,
+            file_recycle::snapshot(&path.canonicalize().unwrap(), &[]).unwrap()
+        );
+        assert_eq!(
+            Target::resolve(&history, "invalid", Some(&path), &[]),
+            Err("local_recycle_changed".into())
+        );
     }
 
     #[test]

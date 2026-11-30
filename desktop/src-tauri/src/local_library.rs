@@ -606,11 +606,13 @@ mod tests {
     fn preparing_one_song_avoids_canonicalizing_unrelated_library_paths() {
         use crate::delete_plan::Target;
         let root = tempfile::tempdir().unwrap();
-        let selected = root.path().join("selected.mp3");
+        // 模拟正式导入，入库前统一使用规范化目录。
+        let canonical_root = root.path().canonicalize().unwrap();
+        let selected = canonical_root.join("selected.mp3");
         mp3(&selected);
         let mut history = History::new(Database::memory(), root.path().into());
         let mut paths = (0..512)
-            .map(|i| root.path().join(format!("unrelated-{i}.mp3")))
+            .map(|i| canonical_root.join(format!("unrelated-{i}.mp3")))
             .collect::<Vec<_>>();
         paths.push(selected.clone());
         import(&mut history, &paths).unwrap();
@@ -631,7 +633,7 @@ mod tests {
         let plan_calls = PATH_KEY_CALLS.with(|count| count.get());
         assert_eq!(target.path, selected);
         assert_eq!((list_calls, plan_calls), (513, 1));
-        let other = root.path().join("other.mp3");
+        let other = canonical_root.join("other.mp3");
         mp3(&other);
         import(&mut history, &[other]).unwrap();
         assert_eq!(Target::resolve(&history, &id, None, &[]).unwrap(), target);
