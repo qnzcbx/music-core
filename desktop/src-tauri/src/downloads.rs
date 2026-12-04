@@ -432,25 +432,39 @@ async fn resolve_recording_quality(
     })
 }
 
-async fn select_auto_with<T, A, AF, Q, QF>(
+async fn select_auto_with<T, A, AF, P, Q, QF>(
     active: Option<A>,
+    is_high: P,
     mut tier_resolve: Q,
 ) -> Result<T, String>
 where
     A: FnOnce() -> AF,
     AF: std::future::Future<Output = Result<T, String>>,
+    P: Fn(&T) -> bool,
     Q: FnMut(&'static str) -> QF,
     QF: std::future::Future<Output = Result<T, String>>,
 {
     let mut last = "media_unavailable".to_owned();
+    let mut verified_standard_active: Option<T> = None;
     if let Some(try_active) = active {
         match try_active().await {
-            Ok(resolved) => return Ok(resolved),
+            Ok(resolved) => {
+                // 当前播放版本满足既有 high 判定（含高品质与无损）时直接复用；仅标准品质时先尝试获取高品质。
+                if is_high(&resolved) {
+                    return Ok(resolved);
+                }
+                verified_standard_active = Some(resolved);
+            }
             Err(error) if !is_auto_recoverable(&error) => return Err(error),
             Err(error) => last = error,
         }
     }
     for tier in ["high", "standard"] {
+        if tier == "standard" {
+            if let Some(resolved) = verified_standard_active.take() {
+                return Ok(resolved);
+            }
+        }
         match tier_resolve(tier).await {
             Ok(resolved) => return Ok(resolved),
             Err(error) if !is_auto_recoverable(&error) => return Err(error),
@@ -493,17 +507,21 @@ async fn resolve_recording(
             })
         }
     });
-    select_auto_with(active, |tier| {
-        let config_ref = &config;
-        async move {
-            tokio::time::timeout(
-                AUTO_TIER_TIMEOUT,
-                resolve_recording_quality(client, config_ref, r, tier),
-            )
-            .await
-            .map_err(|_| "upstream_timeout")?
-        }
-    })
+    select_auto_with(
+        active,
+        |resolved| crate::download_media::satisfies(&resolved.representation, "high"),
+        |tier| {
+            let config_ref = &config;
+            async move {
+                tokio::time::timeout(
+                    AUTO_TIER_TIMEOUT,
+                    resolve_recording_quality(client, config_ref, r, tier),
+                )
+                .await
+                .map_err(|_| "upstream_timeout")?
+            }
+        },
+    )
     .await
 }
 
@@ -1600,65 +1618,137 @@ mod tests {
     async fn auto_policy_prefers_active_then_high_then_standard_and_stops_on_denial() {
         use std::sync::{Arc, Mutex};
 
-        // 1. 当前播放版本可用时直接复用，不调用高品质/标准品质
-        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let t1 = tiers.clone();
-        let chosen = select_auto_with(
-            Some(|| async { Ok::<_, String>("active_playback") }),
-            move |tier| {
-                t1.lock().unwrap().push(tier);
-                async { Ok("tier") }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(chosen, "active_playback");
-        assert!(tiers.lock().unwrap().is_empty());
+        let rep_aac_96 = json!({"codec": "aac", "bitrateBps": 96_000, "lossless": false});
+        let rep_mp3_320 = json!({"codec": "mp3", "bitrateBps": 320_000, "lossless": false});
+        let rep_flac = json!({"codec": "flac", "lossless": true});
+        let is_high = |item: &(&'static str, Value)| {
+            crate::download_media::satisfies(&item.1, "high")
+        };
 
-        // 2. 无播放会话时优先尝试高品质，成功后不继续标准品质
+        // 1. 当前播放版本为高品质（320k MP3）或无损（FLAC）时直接复用，不调用高品质/标准品质
+        for (label, rep) in [("active_high", rep_mp3_320.clone()), ("active_lossless", rep_flac.clone())] {
+            let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let t1 = tiers.clone();
+            let chosen = select_auto_with(
+                Some(move || async move { Ok::<_, String>((label, rep)) }),
+                is_high,
+                move |tier| {
+                    t1.lock().unwrap().push(tier);
+                    async move { Ok((tier, json!({}))) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen.0, label);
+            assert!(tiers.lock().unwrap().is_empty());
+        }
+
+        // 2. 当前播放版本为 AAC 96 kbps（仅标准品质）且高品质可用时，优先采用高品质
         let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let t2 = tiers.clone();
-        let chosen = select_auto_with::<&'static str, fn() -> std::future::Ready<Result<&'static str, String>>, _, _, _>(
-            None,
+        let high_rep = rep_mp3_320.clone();
+        let active_std = rep_aac_96.clone();
+        let chosen = select_auto_with(
+            Some(move || async move { Ok::<_, String>(("active_aac_96", active_std)) }),
+            is_high,
             move |tier| {
                 t2.lock().unwrap().push(tier);
-                async move { Ok(tier) }
+                let high_rep = high_rep.clone();
+                async move { Ok((tier, high_rep)) }
             },
         )
         .await
         .unwrap();
-        assert_eq!(chosen, "high");
+        assert_eq!(chosen.0, "high");
         assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
 
-        // 3. 当前播放版本和高品质均技术性失败时依次回退至标准品质
+        // 3. 当前播放版本为 AAC 96 kbps，高品质因技术故障不可用时，直接复用已核实的当前播放标准版本，不再重复解析 standard
         let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let t3 = tiers.clone();
+        let active_std = rep_aac_96.clone();
         let chosen = select_auto_with(
-            Some(|| async { Err::<&str, _>("upstream_timeout".into()) }),
+            Some(move || async move { Ok::<_, String>(("active_aac_96", active_std)) }),
+            is_high,
             move |tier| {
                 t3.lock().unwrap().push(tier);
+                async move { Err::<(&'static str, Value), _>("media_unavailable".into()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.0, "active_aac_96");
+        assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
+
+        // 4. 当前播放版本为 AAC 96 kbps，但高品质返回明确权限拒绝时立即停止，不借当前播放版本规避限制
+        for stop_err in ["access_denied", "preview_only", "encrypted_media"] {
+            let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let t4 = tiers.clone();
+            let active_std = rep_aac_96.clone();
+            let err = select_auto_with(
+                Some(move || async move { Ok::<_, String>(("active_aac_96", active_std)) }),
+                is_high,
+                move |tier| {
+                    t4.lock().unwrap().push(tier);
+                    async move { Err::<(&'static str, Value), _>(stop_err.into()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, stop_err);
+            assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
+        }
+
+        // 5. 无播放会话时优先尝试高品质，成功后不继续标准品质
+        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t5 = tiers.clone();
+        let high_rep = rep_mp3_320.clone();
+        let chosen = select_auto_with::<(&'static str, Value), fn() -> std::future::Ready<Result<(&'static str, Value), String>>, _, _, _, _>(
+            None,
+            is_high,
+            move |tier| {
+                t5.lock().unwrap().push(tier);
+                let high_rep = high_rep.clone();
+                async move { Ok((tier, high_rep)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.0, "high");
+        assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
+
+        // 6. 当前播放版本和高品质均技术性失败时依次回退至标准品质
+        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t6 = tiers.clone();
+        let std_rep = rep_aac_96.clone();
+        let chosen = select_auto_with(
+            Some(|| async { Err::<(&'static str, Value), _>("upstream_timeout".into()) }),
+            is_high,
+            move |tier| {
+                t6.lock().unwrap().push(tier);
+                let std_rep = std_rep.clone();
                 async move {
                     if tier == "high" {
                         Err("media_unavailable".into())
                     } else {
-                        Ok("standard")
+                        Ok(("standard", std_rep))
                     }
                 }
             },
         )
         .await
         .unwrap();
-        assert_eq!(chosen, "standard");
+        assert_eq!(chosen.0, "standard");
         assert_eq!(*tiers.lock().unwrap(), vec!["high", "standard"]);
 
-        // 4. 明确权限拒绝或试听限制立即停止，不通过 Auto 降档规避
+        // 7. 无播放会话时，明确权限拒绝或试听限制立即停止，不通过 Auto 降档规避
         for stop_err in ["access_denied", "preview_only", "encrypted_media"] {
             let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-            let t4 = tiers.clone();
-            let err = select_auto_with::<&'static str, fn() -> std::future::Ready<Result<&'static str, String>>, _, _, _>(
+            let t7 = tiers.clone();
+            let err = select_auto_with::<(&'static str, Value), fn() -> std::future::Ready<Result<(&'static str, Value), String>>, _, _, _, _>(
                 None,
+                is_high,
                 move |tier| {
-                    t4.lock().unwrap().push(tier);
+                    t7.lock().unwrap().push(tier);
                     async move { Err(stop_err.into()) }
                 },
             )

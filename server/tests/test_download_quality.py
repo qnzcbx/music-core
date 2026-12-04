@@ -256,20 +256,42 @@ def test_qq_tang_accepts_base_title_on_matching_mid_and_rejects_conflicts():
         assert exc.value.code == ErrorCode.UPSTREAM_INVALID_RESPONSE
 
 
+def aac(bitrate=96000):
+    def box(kind, payload):
+        return (len(payload) + 8).to_bytes(4, 'big') + kind + payload
+    esds_payload = bytes(12) + bytes([4, 13, 64, 0, 0, 0, 0, 0, 0, 0, 0]) + bitrate.to_bytes(4, 'big') + bytes(4)
+    esds = box(b'esds', esds_payload)
+    mp4a = box(b'mp4a', bytes(24) + (44100 << 16).to_bytes(4, 'big') + esds)
+    stsd = box(b'stsd', bytes(8) + mp4a)
+    moov = box(b'moov', box(b'trak', box(b'mdia', box(b'minf', box(b'stbl', stsd)))))
+    return box(b'ftyp', b'M4A \x00\x00\x00\x00') + moov
+
+
 def test_auto_quality_prefers_active_playback_then_high_then_standard(tmp_path, monkeypatch):
     import app.core.media_probe as probe
-    from app.downloads import DownloadSettings
+    from app.downloads import DownloadSettings, resolve_download_media
 
     async def allow(*args):
         pass
 
     monkeypatch.setattr(probe, 'validate_target', allow)
     raw_std = mp3(False)
+    raw_aac_96 = aac(96000)
     raw_high = mp3(True)
     raw_flac = flac() + b'\0' * 128
 
     def media_stream(request):
-        raw = raw_flac if 'playing' in request.url.path else raw_high if 'high' in request.url.path else raw_std
+        path = request.url.path
+        if 'playing-flac' in path:
+            raw = raw_flac
+        elif 'playing-high' in path:
+            raw = raw_high
+        elif 'playing-aac96' in path:
+            raw = raw_aac_96
+        elif 'high' in path:
+            raw = raw_high
+        else:
+            raw = raw_std
         end = min(int(request.headers.get('range', f'bytes=0-{len(raw)-1}').split('-')[1]), len(raw) - 1)
         return httpx.Response(
             206,
@@ -304,7 +326,7 @@ def test_auto_quality_prefers_active_playback_then_high_then_standard(tmp_path, 
                 id='other',
                 identity=TrackIdentity(providerId='qq', platformId='0039MnYb0qxYhV'),
                 resolvedAt=1,
-                upstreamUrl='https://cdn.test/playing.flac',
+                upstreamUrl='https://cdn.test/playing-flac.flac',
                 representation=MediaRepresentation(),
             )
         )
@@ -316,27 +338,55 @@ def test_auto_quality_prefers_active_playback_then_high_then_standard(tmp_path, 
         assert opt['representation']['bitrateBps'] == 320000
         assert resolve_calls == ['high']
 
-        # 2. 目标曲目正在播放且符合下载条件时：Auto 优先复用当前播放版本
+        # 2. 目标曲目正在播放高品质（320k MP3）或无损（FLAC）时：直接复用当前播放版本，不额外请求 high/standard
+        for tag, url, expected_codec, expected_lossless in [
+            ('playing-high', 'https://cdn.test/playing-high.mp3', 'mp3', False),
+            ('playing-flac', 'https://cdn.test/playing-flac.flac', 'flac', True),
+        ]:
+            resolve_calls.clear()
+            playing_stored = app.state.media_store.put(
+                ResolvedMedia(
+                    id=tag,
+                    identity=TrackIdentity(**target),
+                    resolvedAt=1,
+                    upstreamUrl=url,
+                    representation=MediaRepresentation(),
+                )
+            )
+            lease_key = app.state.playback_leases.create(playing_stored.id)
+            opt_playing = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+            assert opt_playing['availability'] == 'available'
+            assert opt_playing['representation']['codec'] == expected_codec
+            assert opt_playing['representation']['lossless'] is expected_lossless
+            assert resolve_calls == []
+            app.state.playback_leases.close(lease_key)
+
+        # 3. 当前播放版本为 AAC 96 kbps（仅标准品质）且高品质可用时：优先获取高品质（探测与正式下载一致）
         resolve_calls.clear()
-        playing_stored = app.state.media_store.put(
+        aac_stored = app.state.media_store.put(
             ResolvedMedia(
-                id='playing',
+                id='playing-aac96-1',
                 identity=TrackIdentity(**target),
                 resolvedAt=1,
-                upstreamUrl='https://cdn.test/playing.flac',
+                upstreamUrl='https://cdn.test/playing-aac96.m4a',
                 representation=MediaRepresentation(),
             )
         )
-        lease_key = app.state.playback_leases.create(playing_stored.id)
-        opt_playing = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
-        assert opt_playing['availability'] == 'available'
-        assert opt_playing['representation']['codec'] == 'flac'
-        assert opt_playing['representation']['lossless'] is True
-        assert resolve_calls == []
-        app.state.playback_leases.close(lease_key)
-
-        # 3. 高品质技术性不可用时，Auto 正常降档至标准品质
+        aac_lease = app.state.playback_leases.create(aac_stored.id)
+        opt_upgrade = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+        assert opt_upgrade['availability'] == 'available'
+        assert opt_upgrade['representation']['codec'] == 'mp3'
+        assert opt_upgrade['representation']['bitrateBps'] == 320000
+        assert resolve_calls == ['high']
+        # 正式下载/重试同样优先 high
         resolve_calls.clear()
+        dl_media = asyncio.run(resolve_download_media(app.state, TrackIdentity(**target), 'auto', verify=False))
+        assert dl_media.id == 'r-high'
+        assert resolve_calls == ['high']
+
+        # 4. 当前播放版本为 AAC 96 kbps，高品质因技术故障不可用时：直接复用已验证的当前播放标准版本，不再重复解析 standard
+        resolve_calls.clear()
+        app.state.download_quality_cache.clear()
 
         async def resolve_high_fails(identity, options):
             resolve_calls.append(options.providerQualityId)
@@ -351,19 +401,45 @@ def test_auto_quality_prefers_active_playback_then_high_then_standard(tmp_path, 
             )
 
         app.state.qq = SimpleNamespace(resolve=resolve_high_fails)
+        opt_reuse_std = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+        assert opt_reuse_std['availability'] == 'available'
+        assert opt_reuse_std['representation']['codec'] == 'aac'
+        assert opt_reuse_std['representation']['bitrateBps'] == 96000
+        assert resolve_calls == ['high']
+        # 正式下载/重试同样复用当前播放的 AAC 96k，不再调用 standard
+        resolve_calls.clear()
+        dl_reuse = asyncio.run(resolve_download_media(app.state, TrackIdentity(**target), 'auto', verify=False))
+        assert dl_reuse.id == aac_stored.id
+        assert dl_reuse.representation.codec == 'aac'
+        assert dl_reuse.representation.bitrateBps == 96000
+        assert resolve_calls == ['high']
+
+        # 5. 当前播放版本为 AAC 96 kbps，但高品质返回明确权限拒绝时立即停止，不复用当前播放版本规避限制
+        resolve_calls.clear()
+        app.state.download_quality_cache.clear()
+
+        async def resolve_denied(identity, options):
+            resolve_calls.append(options.providerQualityId)
+            raise CoreError(ErrorCode.ACCESS_DENIED)
+
+        app.state.qq = SimpleNamespace(resolve=resolve_denied)
+        opt_denied_active = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+        assert opt_denied_active['availability'] == 'unavailable'
+        assert opt_denied_active['errorCode'] == 'access_denied'
+        assert resolve_calls == ['high']
+        app.state.playback_leases.close(aac_lease)
+
+        # 6. 无播放会话时，高品质技术性不可用则正常降档至标准品质
+        resolve_calls.clear()
+        app.state.qq = SimpleNamespace(resolve=resolve_high_fails)
         target2 = {'providerId': 'qq', 'platformId': '004CtIkc1xwVuc'}
         opt_std = client.post('/api/downloads/options', json={'identity': target2, 'quality': 'auto'}).json()
         assert opt_std['availability'] == 'available'
         assert opt_std['representation']['bitrateBps'] == 128000
         assert resolve_calls == ['high', 'standard']
 
-        # 4. 明确权限拒绝必须立即终止，不通过 Auto 降档规避
+        # 7. 无播放会话时，明确权限拒绝必须立即终止，不通过 Auto 降档规避
         resolve_calls.clear()
-
-        async def resolve_denied(identity, options):
-            resolve_calls.append(options.providerQualityId)
-            raise CoreError(ErrorCode.ACCESS_DENIED)
-
         app.state.qq = SimpleNamespace(resolve=resolve_denied)
         target3 = {'providerId': 'qq', 'platformId': '002xCSr70uHaT0'}
         opt_denied = client.post('/api/downloads/options', json={'identity': target3, 'quality': 'auto'}).json()

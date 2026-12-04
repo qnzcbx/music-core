@@ -443,7 +443,8 @@ async fn dispatch(state: &Desktop, request: Operation) -> Result<Value, String> 
         ProvidersList => Ok(provider::catalog()),
         SearchPage(input) => {
             let body = serde_json::to_value(input).map_err(|_| "invalid_input")?;
-            let mut page = provider::search(&state.client, &body).await?;
+            let mut page =
+                provider::search_with_qq_router(&state.client, &state.qq_search, &body).await?;
             covers::Covers::map_page(&mut page);
             state.downloads.register(&mut page);
             Ok(page)

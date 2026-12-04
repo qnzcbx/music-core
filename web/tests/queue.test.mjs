@@ -7,11 +7,18 @@ import {decodePlayer} from '../src/player/player-persistence.ts';
 import {trackIdentity} from '../src/utils/player-queue.ts';
 const song=(id,providerId='kuwo')=>({id,identity:{providerId,platformId:id},title:'同名歌曲',artist:'歌手',album:'专辑',duration:10});
 const local=fileId=>({kind:'local',fileId,id:JSON.stringify(['local',fileId]),title:'历史.mp3',artist:'',album:'',cover:null,duration:null});
-test('下一首最后指定优先，去重且不打断当前播放', async () => {
+test('空队列或无当前歌曲点击下一首立即播放，有当前歌曲时仅调整下一首且不打断', async () => {
  const f=fixture(), q=f.queue;
- assert.equal(q.playNext(song('2')),true);
- assert.deepEqual(f.calls,[]);
- await q.select(song('1'));
+ // 1. 空队列点击 playNext 立即添加并播放，只打开一次，且不残留到 upNextKeys
+ assert.equal(q.playNext(song('1')),true);
+ assert.equal(q.current.value,q.key(song('1')));
+ assert.deepEqual(f.calls,['1']);
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ // 快速连续点击同一首不重复打开
+ assert.equal(q.playNext(song('1')),false);
+ assert.deepEqual(f.calls,['1']);
+
+ // 2. 已有当前歌曲（含播放/暂停/恢复展示）时维持下一首优先级，不打断当前歌曲
  q.position.value=5;
  assert.equal(q.playNext(song('3')),true);
  assert.equal(q.playNext(song('2')),true);
@@ -19,12 +26,62 @@ test('下一首最后指定优先，去重且不打断当前播放', async () =>
  assert.equal(q.playNext(song('2')),false);
  assert.equal(q.position.value,5);
  assert.equal(q.entries.value.length,3);
+ assert.deepEqual(f.calls,['1']);
  q.setMode('repeat_one');
  await q.advance(true);
  assert.equal(f.calls.at(-1),'1');
  await q.next();
  assert.equal(f.calls.at(-1),'2');
+
+ // 3. 队列非空但 current 为空时，点击已有歌曲直接播放且不重复添加
+ await q.remove(q.current.value);
+ assert.equal(q.current.value,null);
+ const countBefore=q.entries.value.length;
+ assert.equal(q.playNext(song('3')),true);
+ assert.equal(q.entries.value.length,countBefore);
+ assert.equal(q.current.value,q.key(song('3')));
+ assert.equal(f.calls.at(-1),'3');
+ assert.equal(q.navigation.upNextKeys.includes(q.key(song('3'))),false);
  f.close();
+});
+
+test('空队列下一首自动播放覆盖桌面本地歌曲、快速双击防重入与清空队列防复活', async () => {
+ // 1. 桌面本地歌曲空队列点击下一首立即播放，且普通 add 仍不自动播放
+ const localId='b'.repeat(64);
+ const localId2='c'.repeat(64);
+ const opened=[];
+ const scope=effectScope();
+ let releaseFirst;
+ const q=scope.run(()=>useQueue(
+   row=>{
+     opened.push(row.kind==='local'?row.fileId:row.identity?.platformId);
+     if (row.kind==='local' && row.fileId===localId) return new Promise(r=>{releaseFirst=r;});
+     return Promise.resolve();
+   },
+   async()=>{},
+   ()=>true,
+   ()=>0,
+ ));
+ q.add(local(localId2));
+ assert.deepEqual(opened,[]);
+ // 当前队列非空但 current 为空，对本地歌曲点击 playNext 立即播放；快速双击不重复打开
+ assert.equal(q.playNext(local(localId)),true);
+ assert.equal(q.playNext(local(localId)),false);
+ assert.deepEqual(opened,[localId]);
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ // 正在加载中点击另一首不打断当前加载，仅排入下一首
+ assert.equal(q.playNext(local(localId2)),true);
+ assert.deepEqual(opened,[localId]);
+ assert.deepEqual(q.navigation.upNextKeys,[q.key(local(localId2))]);
+ // 清空队列后旧异步打开完成不会恢复已清空歌曲或提交错误历史
+ await q.clear();
+ releaseFirst();
+ await Promise.resolve();
+ await Promise.resolve();
+ assert.equal(q.current.value,null);
+ assert.deepEqual(q.entries.value,[]);
+ assert.deepEqual(q.navigation.history,[]);
+ scope.stop();
 });
 
 test('批量播放完整集合，保留旧条目并只打开首曲', async () => {

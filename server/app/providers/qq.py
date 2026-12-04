@@ -3,9 +3,10 @@ import asyncio
 import json
 import math
 import re
+from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
 from secrets import randbelow
-from time import time
+from time import monotonic, time
 from urllib.parse import urljoin,urlsplit
 from uuid import uuid4
 import httpx
@@ -21,13 +22,46 @@ SEARCH_URL='https://c.y.qq.com/soso/fcgi-bin/client_search_cp'
 VKEYS_SEARCH_URL='https://api.vkeys.cn/v2/music/tencent/search/song'
 VKEY_MODULE='music.vkey.GetVkey'
 
-SEARCH_ROUTE_TIMEOUTS={'classic':8,'vkeys':7}
+SEARCH_ROUTE_TIMEOUTS={'classic':6,'vkeys':7}
+SEARCH_RERACE_INTERVAL=24*3600.0
+DEFAULT_RATE_LIMIT_COOLDOWN=5.0
 SEARCH_RETRYABLE_CODES=(
     ErrorCode.UPSTREAM_FAILURE,
     ErrorCode.UPSTREAM_TIMEOUT,
     ErrorCode.UPSTREAM_INVALID_RESPONSE,
     ErrorCode.PROVIDER_CONTEXT_REJECTED,
 )
+
+
+def parse_retry_after(header_value: str | None) -> float | None:
+    if not isinstance(header_value,str) or not header_value.strip():
+        return None
+    raw=header_value.strip()
+    if raw.isdigit():
+        return min(3600.0,max(0.0,float(int(raw))))
+    try:
+        target=parsedate_to_datetime(raw)
+        if target is None:
+            return None
+        delta=target.timestamp()-time()
+        return min(3600.0,max(0.0,delta))
+    except (TypeError,ValueError,OverflowError):
+        return None
+
+
+def _error_priority(error: CoreError) -> int:
+    # 双路线均失败时，优先保留明确权限拒绝和限流，不统一覆盖为 upstream_failure。
+    if error.code==ErrorCode.ACCESS_DENIED:
+        return 4 if getattr(error,'platform_restricted',False) else 3
+    if error.code==ErrorCode.UPSTREAM_RATE_LIMITED:
+        return 2
+    if error.code==ErrorCode.UPSTREAM_TIMEOUT:
+        return 1
+    return 0
+
+
+def _pick_combined_error(first: CoreError, second: CoreError) -> CoreError:
+    return first if _error_priority(first)>=_error_priority(second) else second
 ALBUM_COVER_RE=re.compile(r'^/music/photo_new/T002R\d+x\d+M000([A-Za-z0-9]{1,64})\.jpg$')
 DURATION_RE=re.compile(r'^(?:(\d+)小时)?(?:(\d+)分)?(?:(\d+)秒)?$')
 
@@ -139,7 +173,7 @@ class QQProvider:
 
     id='qq'
 
-    def __init__(self,client: httpx.AsyncClient,*,cookie='',route_order=('official',),resolve_timeout=25,continue_on_transient=True,enabled_external_routes=(),allow_request_bound=False,search_routes=('classic','vkeys'),search_timeout=16):
+    def __init__(self,client: httpx.AsyncClient,*,cookie='',route_order=('official',),resolve_timeout=25,continue_on_transient=True,enabled_external_routes=(),allow_request_bound=False,search_routes=('classic','vkeys'),search_timeout=14,clock=monotonic,rerace_interval=SEARCH_RERACE_INTERVAL,rate_limit_cooldown=DEFAULT_RATE_LIMIT_COOLDOWN):
         if isinstance(route_order,(tuple,list)) and 'qqovo' in route_order:
             raise ValueError('qqovo 已移除，请从 MUSIC_CORE_QQ_RESOLVER_ORDER 删除该名称')
         if not isinstance(route_order,(list,tuple)) or not route_order or any(r not in ('official','vkeys','tang','xunhuisi') for r in route_order) or len(set(route_order))!=len(route_order):raise ValueError('QQ resolver order invalid')
@@ -161,6 +195,16 @@ class QQProvider:
         self.continue_on_transient=continue_on_transient
         self.client=client
         self._cookie=cookie
+        self._clock=clock
+        self._rerace_interval=float(rerace_interval)
+        self._rate_limit_cooldown=float(rate_limit_cooldown)
+        # 应用级内存搜索路线选择状态，不落盘，重启后重新建立。
+        self._preferred_route: str | None = None
+        self._last_race_at: float | None = None
+        self._racing: bool = False
+        self._generation: int = 0
+        self._rate_limited_until: dict[str, float] = {}
+        self._search_waiters: list[asyncio.Future] = []
         parsed=SimpleCookie()
         try:parsed.load(cookie)
         except Exception:raise CoreError(ErrorCode.INVALID_INPUT) from None
@@ -188,7 +232,7 @@ class QQProvider:
         if not isinstance(result.get('data'),dict):raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
         return result['data']
 
-    async def request_json(self,request: httpx.Request,*,timeout: float = 20,ok_codes=(0,None),isolate_auth: bool = False) -> dict:
+    async def request_json(self,request: httpx.Request,*,timeout: float = 20,ok_codes=(0,None),isolate_auth: bool = False,platform_access: bool = True) -> dict:
         async def execute():
             response=None
             try:
@@ -196,8 +240,15 @@ class QQProvider:
                 if isolate_auth:
                     send_kwargs['auth']=None
                 response=await self.client.send(request,**send_kwargs)
-                if response.status_code in (401,403):raise CoreError(ErrorCode.ACCESS_DENIED)
-                if response.status_code==429:raise CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+                retry_after=parse_retry_after(response.headers.get('retry-after'))
+                if response.status_code in (401,403):
+                    err=CoreError(ErrorCode.ACCESS_DENIED)
+                    err.platform_restricted=platform_access
+                    raise err
+                if response.status_code==429:
+                    err=CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+                    err.retry_after=retry_after
+                    raise err
                 if response.status_code!=200:raise CoreError(ErrorCode.UPSTREAM_FAILURE)
                 body=bytearray()
                 async for chunk in response.aiter_bytes():
@@ -206,8 +257,14 @@ class QQProvider:
                 try:data=json.loads(body)
                 except (ValueError,UnicodeError):raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE) from None
                 if not isinstance(data,dict):raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
-                if data.get('code') in (401,403,'401','403'):raise CoreError(ErrorCode.ACCESS_DENIED)
-                if data.get('code') in (429,'429'):raise CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+                if data.get('code') in (401,403,'401','403'):
+                    err=CoreError(ErrorCode.ACCESS_DENIED)
+                    err.platform_restricted=platform_access
+                    raise err
+                if data.get('code') in (429,'429'):
+                    err=CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+                    err.retry_after=retry_after
+                    raise err
                 if data.get('code') is None and None not in ok_codes:raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
                 if data.get('code') not in ok_codes:raise CoreError(ErrorCode.UPSTREAM_FAILURE)
                 return data
@@ -217,14 +274,15 @@ class QQProvider:
         except (httpx.TimeoutException,asyncio.TimeoutError):raise CoreError(ErrorCode.UPSTREAM_TIMEOUT) from None
         except httpx.HTTPError:raise CoreError(ErrorCode.UPSTREAM_FAILURE) from None
 
-    async def _search_classic(self,query: str,limit: int,page: int) -> SearchPage:
+    async def _search_classic(self,query: str,limit: int,page: int,timeout: float | None = None) -> SearchPage:
         headers={'User-Agent':'Mozilla/5.0','Referer':'https://y.qq.com/'}
         if self._cookie:
             headers['Cookie']=self._cookie
         data=await self.request_json(
             httpx.Request('GET',SEARCH_URL,headers=headers,params={
                 'w':query,'p':page,'n':limit,'format':'json','t':0,'platform':'yqq.json','new_json':1}),
-            timeout=SEARCH_ROUTE_TIMEOUTS['classic'],
+            timeout=SEARCH_ROUTE_TIMEOUTS['classic'] if timeout is None else min(SEARCH_ROUTE_TIMEOUTS['classic'],timeout),
+            platform_access=True,
         )
         body=data.get('data')
         song=body.get('song') if isinstance(body,dict) else None
@@ -241,16 +299,22 @@ class QQProvider:
         more=bool(rows) and page<10 and (not isinstance(total,int) or page*limit<total)
         return SearchPage(items=tuple(items),nextCursor=f'{page+1}:{limit}' if more else None)
 
-    async def _search_vkeys(self,query: str,limit: int,page: int) -> SearchPage:
+    async def _search_vkeys(self,query: str,limit: int,page: int,timeout: float | None = None) -> SearchPage:
         # 第三方备用搜索绝不附带用户的 QQ Cookie 或共享客户端认证头。
         data=await self.request_json(
             httpx.Request('GET',VKEYS_SEARCH_URL,headers={'User-Agent':'Mozilla/5.0'},params={
                 'word':query,'page':page,'num':limit}),
-            timeout=SEARCH_ROUTE_TIMEOUTS['vkeys'],
+            timeout=SEARCH_ROUTE_TIMEOUTS['vkeys'] if timeout is None else min(SEARCH_ROUTE_TIMEOUTS['vkeys'],timeout),
             ok_codes=(200,),
             isolate_auth=True,
+            platform_access=False,
         )
-        check_access(data)
+        try:
+            check_access(data)
+        except CoreError as error:
+            if error.code==ErrorCode.ACCESS_DENIED:
+                error.platform_restricted=True
+            raise
         rows=data.get('data')
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
@@ -263,40 +327,208 @@ class QQProvider:
         more=len(rows)>=limit and page<10
         return SearchPage(items=tuple(items),nextCursor=f'vkeys:{page+1}:{limit}' if more else None)
 
+    def _notify_search_waiters(self) -> None:
+        waiters=self._search_waiters
+        self._search_waiters=[]
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    def _is_route_rate_limited(self,route: str) -> bool:
+        until=self._rate_limited_until.get(route)
+        if until is None:
+            return False
+        if self._clock()<until:
+            return True
+        self._rate_limited_until.pop(route,None)
+        return False
+
+    def _record_rate_limit(self,route: str,error: CoreError) -> None:
+        if error.code!=ErrorCode.UPSTREAM_RATE_LIMITED:
+            return
+        retry_after=getattr(error,'retry_after',None)
+        cooldown=self._rate_limit_cooldown if retry_after is None else retry_after
+        if cooldown>0:
+            until=self._clock()+cooldown
+            self._rate_limited_until[route]=max(self._rate_limited_until.get(route,0.0),until)
+
+    async def _run_search_route(self,route: str,query: str,limit: int,page: int,remaining: float) -> SearchPage:
+        if self._is_route_rate_limited(route):
+            raise CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+        if remaining<=0:
+            raise CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+        try:
+            return await (
+                self._search_classic(query,limit,page,timeout=remaining)
+                if route=='classic'
+                else self._search_vkeys(query,limit,page,timeout=remaining)
+            )
+        except CoreError as error:
+            self._record_rate_limit(route,error)
+            raise
+
+    async def _race_search(self,query: str,limit: int,page: int,race_gen: int,loop_deadline: float) -> SearchPage:
+        loop=asyncio.get_running_loop()
+        tasks: dict[asyncio.Task, str]={}
+        immediate_errors: dict[str, CoreError]={}
+        committed=False
+        try:
+            remaining=loop_deadline-loop.time()
+            if remaining<=0:
+                raise CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+            for route in self.search_routes:
+                if self._is_route_rate_limited(route):
+                    immediate_errors[route]=CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+                else:
+                    task=asyncio.create_task(self._run_search_route(route,query,limit,page,remaining))
+                    tasks[task]=route
+            if not tasks:
+                combined=None
+                for err in immediate_errors.values():
+                    combined=err if combined is None else _pick_combined_error(combined,err)
+                raise combined or CoreError(ErrorCode.UPSTREAM_RATE_LIMITED)
+
+            pending=set(tasks.keys())
+            errors=dict(immediate_errors)
+            while pending:
+                remaining=loop_deadline-loop.time()
+                if remaining<=0:
+                    raise CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+                done,pending=await asyncio.wait(pending,timeout=remaining,return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    raise CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+                for task in done:
+                    route=tasks[task]
+                    try:
+                        page_result=task.result()
+                    except CoreError as error:
+                        errors[route]=error
+                        # 明确适用于 QQ 平台/账号/资源本身的限制必须立即遵守，不得借助另一条路线规避。
+                        if error.code==ErrorCode.ACCESS_DENIED and getattr(error,'platform_restricted',False):
+                            raise
+                        continue
+                    # 首个有效结果胜出：立即取消另一条未完成请求，被取消者不计为故障。
+                    for loser in list(pending):
+                        loser.cancel()
+                    if pending:
+                        await asyncio.gather(*pending,return_exceptions=True)
+                        pending.clear()
+                    if self._generation==race_gen:
+                        self._preferred_route=route
+                        self._last_race_at=self._clock()
+                        self._racing=False
+                        self._generation+=1
+                        committed=True
+                        self._notify_search_waiters()
+                    self.last_search_route=route
+                    return page_result
+
+            # 双路线均失败：不记录虚假成功时间；若为技术故障清除旧优先路线以便下次重新竞速。
+            combined=None
+            for err in errors.values():
+                combined=err if combined is None else _pick_combined_error(combined,err)
+            if self._generation==race_gen:
+                if all(err.code in SEARCH_RETRYABLE_CODES for err in errors.values()):
+                    self._preferred_route=None
+                self._racing=False
+                self._generation+=1
+                committed=True
+                self._notify_search_waiters()
+            raise combined or CoreError(ErrorCode.UPSTREAM_FAILURE)
+        finally:
+            unfinished=[task for task in tasks if not task.done()]
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                await asyncio.gather(*unfinished,return_exceptions=True)
+            if not committed and self._racing and self._generation==race_gen:
+                self._racing=False
+                self._generation+=1
+                self._notify_search_waiters()
+
+    async def _steady_search(self,route: str,start_gen: int,query: str,limit: int,page: int,loop_deadline: float) -> SearchPage:
+        loop=asyncio.get_running_loop()
+        try:
+            page_result=await self._run_search_route(route,query,limit,page,loop_deadline-loop.time())
+            self.last_search_route=route
+            return page_result
+        except CoreError as error:
+            # 稳态单路线遇到权限拒绝或限流时直接返回，绝不主动请求备用路线规避限制。
+            if error.code not in SEARCH_RETRYABLE_CODES:
+                raise
+            others=[r for r in self.search_routes if r!=route]
+            if not others:
+                raise
+            fallback=others[0]
+            remaining=loop_deadline-loop.time()
+            if remaining<=0:
+                raise CoreError(ErrorCode.UPSTREAM_TIMEOUT) from None
+            try:
+                page_result=await self._run_search_route(fallback,query,limit,page,remaining)
+            except CoreError as fallback_error:
+                if self._generation==start_gen and not self._racing and fallback_error.code in SEARCH_RETRYABLE_CODES:
+                    self._preferred_route=None
+                    self._generation+=1
+                raise _pick_combined_error(error,fallback_error) from None
+            if self._generation==start_gen:
+                self._preferred_route=fallback
+                self._generation+=1
+            self.last_search_route=fallback
+            return page_result
+
     async def search(self,query: str,limit: int,cursor: str | None = None) -> SearchPage:
         self.last_search_route=None
         if not isinstance(query,str) or not 1<=len(query.strip())<=80 or type(limit)is not int or not 1<=limit<=15:
             raise CoreError(ErrorCode.INVALID_INPUT)
         cleaned=query.strip()
         pinned_route,page=parse_search_cursor(cursor,limit)
+        loop=asyncio.get_running_loop()
+        loop_deadline=loop.time()+self.search_timeout
+
         if pinned_route is not None:
             if pinned_route not in self.search_routes:
                 raise CoreError(ErrorCode.INVALID_INPUT)
-            routes=(pinned_route,)
-        else:
-            routes=self.search_routes
+            page_result=await self._run_search_route(pinned_route,cleaned,limit,page,loop_deadline-loop.time())
+            self.last_search_route=pinned_route
+            return page_result
 
-        async def execute() -> SearchPage:
-            failure=None
-            for route in routes:
-                try:
-                    page_result=await (
-                        self._search_classic(cleaned,limit,page)
-                        if route=='classic'
-                        else self._search_vkeys(cleaned,limit,page)
-                    )
-                    self.last_search_route=route
-                    return page_result
-                except CoreError as error:
-                    if pinned_route is not None or error.code not in SEARCH_RETRYABLE_CODES:
-                        raise
-                    failure=error
-            raise failure or CoreError(ErrorCode.UPSTREAM_FAILURE)
+        if len(self.search_routes)==1:
+            only=self.search_routes[0]
+            page_result=await self._run_search_route(only,cleaned,limit,page,loop_deadline-loop.time())
+            self.last_search_route=only
+            return page_result
 
-        try:
-            return await asyncio.wait_for(execute(),self.search_timeout)
-        except asyncio.TimeoutError:
-            raise CoreError(ErrorCode.UPSTREAM_TIMEOUT) from None
+        while True:
+            remaining=loop_deadline-loop.time()
+            if remaining<=0:
+                raise CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+            now=self._clock()
+            pref=self._preferred_route
+            needs_rerace=pref is None or self._last_race_at is None or (now-self._last_race_at)>=self._rerace_interval
+
+            if not needs_rerace and pref is not None:
+                return await self._steady_search(pref,self._generation,cleaned,limit,page,loop_deadline)
+
+            if not self._racing:
+                self._racing=True
+                self._generation+=1
+                race_gen=self._generation
+                return await self._race_search(cleaned,limit,page,race_gen,loop_deadline)
+
+            # 周期性重新竞速期间，若已有优先路线，其他请求继续使用该路线。
+            if pref is not None:
+                return await self._steady_search(pref,self._generation,cleaned,limit,page,loop_deadline)
+
+            # 冷启动竞速进行中：在自身剩余总预算内等待，不持锁，唤醒后检查结果或接棒。
+            waiter=loop.create_future()
+            self._search_waiters.append(waiter)
+            try:
+                await asyncio.wait_for(waiter,timeout=remaining)
+            except asyncio.TimeoutError:
+                raise CoreError(ErrorCode.UPSTREAM_TIMEOUT) from None
+            finally:
+                if waiter in self._search_waiters:
+                    self._search_waiters.remove(waiter)
 
     # 默认只启用官方；外部资格需由调用方核实服务条件，顺序配置不能自行解禁。
     available_routes=('official',)

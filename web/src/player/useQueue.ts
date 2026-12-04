@@ -105,15 +105,26 @@ export function useQueue(
   function playNext(song: PlayableSong) {
     if (!hasPlayableIdentity(song)) return false;
     const key = entryFrom(song).key;
-    if (key === current.value || key === navigation.upNextKeys[0]) return false;
+    const hasCurrent =
+      current.value !== null && entries.value.some((item) => item.key === current.value);
+    if (hasCurrent && (key === current.value || key === navigation.upNextKeys[0])) return false;
     persistence.pause();
+    let opening: Promise<void> | undefined;
     try {
-      if (!add(song)) return false;
-      navigation.upNextKeys = [key, ...navigation.upNextKeys.filter((item) => item !== key)];
-      return true;
+      const entry = add(song);
+      if (!entry) return false;
+      if (!hasCurrent) {
+        // 队列为空或无当前歌曲时立即开始播放，且不把当前歌曲留在 upNextKeys 中。
+        navigation.upNextKeys = navigation.upNextKeys.filter((item) => item !== key);
+        opening = choose(entry);
+      } else {
+        navigation.upNextKeys = [key, ...navigation.upNextKeys.filter((item) => item !== key)];
+      }
     } finally {
       persistence.resume();
     }
+    if (opening) void opening.catch(() => {});
+    return true;
   }
   async function playAll(songs: readonly PlayableSong[]) {
     const existing = new Map(entries.value.map((entry) => [entry.key, entry]));

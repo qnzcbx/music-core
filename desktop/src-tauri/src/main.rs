@@ -34,6 +34,7 @@ struct Desktop {
     covers: covers::Covers,
     downloads: downloads::Downloads,
     library: std::sync::Arc<std::sync::Mutex<local_library::Library>>,
+    qq_search: provider::qq::QqSearchRouter,
 }
 
 
@@ -137,6 +138,7 @@ fn main() {
                 fallbacks,
                 covers: covers.clone(),
                 library: std::sync::Arc::new(std::sync::Mutex::new(local_library::Library::new())),
+                qq_search: provider::qq::QqSearchRouter::new(),
                 downloads: {
                     let mut downloads = downloads::Downloads::with_database(
                         db,

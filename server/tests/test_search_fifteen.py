@@ -17,12 +17,16 @@ def test_fifteen_roundtrip(provider):
         if provider is NeteaseProvider:values={k:v[0] for k,v in parse_qs(request.content.decode()).items()}
         if provider is KuwoProvider:
             assert values['vipver']=='1' and values['rn']=='15';page=int(values['pn'])
-        elif provider is QQProvider:assert values['n']=='15';page=int(values['p'])-1
+        elif provider is QQProvider:
+            if request.url.host=='api.vkeys.cn':assert values['num']=='15';page=int(values['page'])-1
+            else:assert values['n']=='15';page=int(values['p'])-1
         elif provider is NeteaseProvider:assert values['limit']=='15';page=int(values['offset'])//15
         else:assert values['pageSize']=='15';page=int(values['pageNo'])-1
         ids=range(page*15+1,min((page+1)*15,31)+1)
         if provider is KuwoProvider:data={'abslist':[{'MUSICRID':f'MUSIC_{i}','SONGNAME':'人工'} for i in ids],'TOTAL':'31'}
-        elif provider is QQProvider:data={'code':0,'data':{'song':{'list':[{'mid':f'T{i}','title':'人工'} for i in ids],'totalnum':31}}}
+        elif provider is QQProvider:
+            if request.url.host=='api.vkeys.cn':data={'code':200,'data':[{'mid':f'T{i}','song':'人工','singer':'甲'} for i in ids]}
+            else:data={'code':0,'data':{'song':{'list':[{'mid':f'T{i}','title':'人工'} for i in ids],'totalnum':31}}}
         elif provider is NeteaseProvider:data={'code':200,'result':{'songs':[{'id':i,'name':'人工'} for i in ids],'songCount':31}}
         else:data={'code':'000000','songResultData':{'result':[{'contentId':str(i),'name':'人工'} for i in ids],'totalCount':31}}
         return httpx.Response(200,json=data)

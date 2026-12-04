@@ -109,7 +109,7 @@ def create_app(config_path=None, *, transport=None, target_check=validate_target
     @asynccontextmanager
     async def lifespan(api):
         async with MediaClient(timeout=httpx.Timeout(12,connect=5),
-                limits=httpx.Limits(max_connections=10,max_keepalive_connections=5),
+                limits=httpx.Limits(max_connections=20,max_keepalive_connections=10,keepalive_expiry=60),
                 follow_redirects=False,transport=transport) as client:
             api.state.kuwo = KuwoProvider(client)
             # 线路配置独立于页面；沿用预览身份约束，不把配置启用视为正式授权。

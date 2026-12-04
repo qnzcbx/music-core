@@ -68,7 +68,7 @@ async def probe_download_media(state, media, target_quality: str | None = None):
 
 
 async def resolve_download_media(state, identity: TrackIdentity, quality: str, *, verify: bool = False):
-    """统一执行下载解析：显式品质不降档；Auto 遵循 当前播放版本 → 高品质 → 标准品质。"""
+    """统一执行下载解析：显式品质不降档；Auto 优先复用满足 high 的当前播放版本，标准播放版本则先试 high 再复用当前播放版本或降 standard。"""
     provider = provider_for(state, identity.providerId)
     if quality != 'auto':
         media = await provider.resolve(identity, ResolveOptions(purpose='download', providerQualityId=quality))
@@ -79,6 +79,7 @@ async def resolve_download_media(state, identity: TrackIdentity, quality: str, *
         return await probe_download_media(state, media, quality) if verify else media
 
     failure = None
+    verified_standard_active = None
     active = active_playback_media(state, identity)
     if active is not None:
         try:
@@ -101,7 +102,13 @@ async def resolve_download_media(state, identity: TrackIdentity, quality: str, *
             )
             if not satisfies(rep, 'auto'):
                 raise CoreError(ErrorCode.MEDIA_UNAVAILABLE)
-            return active.model_copy(update={'representation': rep.model_copy(update={'providerQualityId': 'auto'})})
+            active_verified = active.model_copy(
+                update={'representation': rep.model_copy(update={'providerQualityId': 'auto'})}
+            )
+            # 当前播放版本满足既有 high 判定（含高品质与无损）时直接复用；仅标准品质时先尝试获取高品质。
+            if satisfies(rep, 'high'):
+                return active_verified
+            verified_standard_active = active_verified
         except CoreError as error:
             if error.code not in AUTO_RECOVERABLE_CODES:
                 raise
@@ -110,6 +117,8 @@ async def resolve_download_media(state, identity: TrackIdentity, quality: str, *
             failure = CoreError(ErrorCode.UPSTREAM_TIMEOUT)
 
     for tier in ('high', 'standard'):
+        if tier == 'standard' and verified_standard_active is not None:
+            return verified_standard_active
         try:
             media = await asyncio.wait_for(
                 provider.resolve(identity, ResolveOptions(purpose='download', providerQualityId=tier)),

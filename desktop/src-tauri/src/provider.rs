@@ -7,7 +7,7 @@ pub(crate) mod migu;
 #[path = "providers/netease.rs"]
 pub(crate) mod netease;
 #[path = "providers/qq.rs"]
-mod qq;
+pub(crate) mod qq;
 use serde_json::{json, Value};
 
 pub struct Media {
@@ -163,11 +163,20 @@ pub fn catalog() -> Value {
 }
 
 pub async fn search(client: &reqwest::Client, body: &Value) -> Result<Value, String> {
+    let router = qq::QqSearchRouter::new();
+    search_with_qq_router(client, &router, body).await
+}
+
+pub async fn search_with_qq_router(
+    client: &reqwest::Client,
+    qq_router: &qq::QqSearchRouter,
+    body: &Value,
+) -> Result<Value, String> {
     tokio::time::timeout(std::time::Duration::from_secs(18), async {
         match body["providerId"].as_str() {
             Some("kuwo") => kuwo::search(client, body).await,
             Some("netease") => netease::search(client, body).await,
-            Some("qq") => qq::search(client, body).await,
+            Some("qq") => qq::search_with_router(client, qq_router, body).await,
             Some("migu") => migu::search(client, body).await,
             _ => Err("invalid_input".into()),
         }

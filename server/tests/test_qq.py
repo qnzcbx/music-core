@@ -26,6 +26,8 @@ def run(call,handler,cookie=''):
 
 def test_search_mapping_and_identity():
     def handler(r):
+        if r.url.host=='api.vkeys.cn':
+            return httpx.Response(503)
         assert r.url.params['w']=='测试' and r.url.params['n']=='2'
         assert r.url.host=='c.y.qq.com'
         return search_response([ROW,ROW],3)
@@ -164,6 +166,9 @@ def test_shared_client_never_sends_qq_cookie_to_kuwo():
             assert r.headers['cookie']=='uin=123; qqmusic_key=synthetic-private'
             return httpx.Response(200,json={'code':0,'data':{'song':{'list':[ROW],'totalnum':1}}},
                 headers={'set-cookie':'qq_context=synthetic-private; Domain=.qq.com; Path=/'})
+        if r.url.host=='api.vkeys.cn':
+            assert 'cookie' not in r.headers
+            return httpx.Response(200,json={'code':200,'data':[]})
         assert r.url.host=='www.kuwo.cn' and 'cookie' not in r.headers
         return httpx.Response(200,json={'abslist':[],'TOTAL':'0'})
     async def execute():
