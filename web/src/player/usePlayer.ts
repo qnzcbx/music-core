@@ -43,7 +43,8 @@ export function usePlayer() {
   let scheduledSession: typeof controller.session = null;
   function schedule() {
     const session = controller.session;
-    if (!session || disposed || local.value) return;
+    // 本地已下载文件会话不触发在线续租定时任务，避免误触发在线重解析。
+    if (!session || disposed || local.value || session.playbackSource === 'downloaded') return;
     if (timer !== undefined && scheduledSession === session) return;
     clearTimeout(timer);
     scheduledSession = session;
@@ -67,10 +68,14 @@ export function usePlayer() {
         timer = undefined;
       }
       if (state.phase === 'ready' || state.phase === 'blocked') {
+        playbackSource.value = controller.session?.playbackSource ?? 'online';
         sync();
         schedule();
       }
-      if (state.phase === 'idle') clearTimeout(timer);
+      if (state.phase === 'idle') {
+        playbackSource.value = null;
+        clearTimeout(timer);
+      }
     },
   });
   const listeners: [string, EventListener][] = [];
@@ -126,6 +131,10 @@ export function usePlayer() {
     } else void queue.advance(true);
   });
   const selectedId = computed(() => selected.value?.id);
+  const selectedLocalFileId = computed(() =>
+    selected.value && isLocalSong(selected.value) ? selected.value.fileId : null,
+  );
+  const playbackSource = ref<'downloaded' | 'online' | null>(null);
   const busy = computed(() => ['opening', 'positioning'].includes(phase.value));
   const failed = computed(() => ['error', 'network'].includes(phase.value));
   const actionLabel = computed(() =>
@@ -260,7 +269,13 @@ export function usePlayer() {
 
   async function releaseLocalForRecycle(fileId: string) {
     const song = selected.value;
-    if (!song || !isLocalSong(song) || song.fileId !== fileId) return;
+    const playingLocalLibrary = !!song && isLocalSong(song) && song.fileId === fileId;
+    const playingDownloadedTrack =
+      !!song &&
+      !isLocalSong(song) &&
+      controller.session?.playbackSource === 'downloaded' &&
+      controller.session?.localFileId === fileId;
+    if (!playingLocalLibrary && !playingDownloadedTrack) return;
     const snapshot = { position: time.value, duration: duration.value };
     const stopped = stop();
     const revision = selectionRevision;
@@ -396,6 +411,8 @@ export function usePlayer() {
     selected,
     localLyrics,
     selectedId,
+    selectedLocalFileId,
+    playbackSource,
     time,
     duration,
     playing,
@@ -423,7 +440,7 @@ export function usePlayer() {
         duration: null,
       }),
     releaseLocalForRecycle,
-    removeLocal: (fileId: string) => queue.remove(JSON.stringify(['local', fileId])),
+    removeLocal: (fileId: string) => queue.removeLocal(fileId),
     toggle: () => {
       if (!selected.value || busy.value) return;
       if (restored) return select(selected.value, time.value);

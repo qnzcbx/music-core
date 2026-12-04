@@ -82,7 +82,7 @@ function duration(seconds?: number | null) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 }
 function current(song: DesktopSong) {
-  return player.selectedId.value === JSON.stringify(['local', song.id]);
+  return player.selectedLocalFileId.value === song.id;
 }
 function playing(song: DesktopSong) {
   return current(song) && player.playing.value;

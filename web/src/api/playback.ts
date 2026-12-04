@@ -1,11 +1,18 @@
-import type { LyricDocument, OpenResponse, TrackIdentity } from '../types/core';
+import type { LyricDocument, MediaRepresentation, OpenResponse, TrackIdentity } from '../types/core';
 import { desktopPlatform, isDesktop } from '../platform/desktop.ts';
 import { ApiError } from './error.ts';
 import { requestJson } from './http.ts';
 import { invokeCore } from './transport.ts';
 
 type Session = { playbackId: string; streamUrl: string };
-type OnlineSession = Session & { identity: TrackIdentity; expiresInSeconds: number };
+export type PlaybackSource = 'downloaded' | 'online';
+type OnlineSession = Session & {
+  identity: TrackIdentity;
+  expiresInSeconds: number;
+  playbackSource?: PlaybackSource;
+  localFileId?: string | null;
+  representation?: MediaRepresentation | null;
+};
 type LocalSession = Session & { cover?: string | null; lyrics?: LyricDocument | null };
 
 export function closePlayback(playbackId: string): Promise<void> {

@@ -7,46 +7,147 @@ import {decodePlayer} from '../src/player/player-persistence.ts';
 import {trackIdentity} from '../src/utils/player-queue.ts';
 const song=(id,providerId='kuwo')=>({id,identity:{providerId,platformId:id},title:'同名歌曲',artist:'歌手',album:'专辑',duration:10});
 const local=fileId=>({kind:'local',fileId,id:JSON.stringify(['local',fileId]),title:'历史.mp3',artist:'',album:'',cover:null,duration:null});
-test('空队列或无当前歌曲点击下一首立即播放，有当前歌曲时仅调整下一首且不打断', async () => {
+test('空队列或无当前歌曲点击下一首立即播放，有当前歌曲时在正后方插入独立待播条目且不打断', async () => {
  const f=fixture(), q=f.queue;
- // 1. 空队列点击 playNext 立即添加并播放，只打开一次，且不残留到 upNextKeys
+ // 1. 空队列点击 playNext 立即添加并播放，只打开一次，且不残留手动待播标记
  assert.equal(q.playNext(song('1')),true);
- assert.equal(q.current.value,q.key(song('1')));
+ assert.equal(q.current.value,q.entries.value[0].key);
  assert.deepEqual(f.calls,['1']);
  assert.deepEqual(q.navigation.upNextKeys,[]);
- // 快速连续点击同一首不重复打开
- assert.equal(q.playNext(song('1')),false);
+
+ // 2. 原队列：[幻听(1, current), 晴天(2), 枫(3), 花海(4)]
+ q.add(song('2'));
+ q.add(song('3'));
+ q.add(song('4'));
+ q.position.value=5;
+
+ // 对已有歌曲“花海(4)”点击下一首：保留原条目，在当前正后方新建独立待播条目
+ assert.equal(q.playNext(song('4')),true);
+ assert.equal(q.position.value,5);
+ assert.deepEqual(q.entries.value.map(e=>e.track.platformId),['1','4','2','3','4']);
+ assert.notEqual(q.entries.value[1].key,q.entries.value[4].key);
+ assert.deepEqual(q.navigation.upNextKeys,[q.entries.value[1].key]);
+
+ // 继续对“美人鱼(5)”点击下一首：插入当前正后方，后指定者优先
+ assert.equal(q.playNext(song('5')),true);
+ assert.deepEqual(q.entries.value.map(e=>e.track.platformId),['1','5','4','2','3','4']);
+ const mermaidKey=q.entries.value[1].key;
+ const huahaiUpNextKey=q.entries.value[2].key;
+ assert.deepEqual(q.navigation.upNextKeys,[mermaidKey,huahaiUpNextKey]);
+
+ // 也允许把当前正在播放的歌曲再次安排到下一首
+ assert.equal(q.playNext(song('1')),true);
+ const replayCurrentKey=q.entries.value[1].key;
+ assert.notEqual(replayCurrentKey,q.current.value);
+ assert.deepEqual(q.entries.value.map(e=>e.track.platformId),['1','1','5','4','2','3','4']);
+ assert.deepEqual(q.navigation.upNextKeys,[replayCurrentKey,mermaidKey,huahaiUpNextKey]);
  assert.deepEqual(f.calls,['1']);
 
- // 2. 已有当前歌曲（含播放/暂停/恢复展示）时维持下一首优先级，不打断当前歌曲
- q.position.value=5;
- assert.equal(q.playNext(song('3')),true);
- assert.equal(q.playNext(song('2')),true);
- assert.equal(q.playNext(song('1')),false);
- assert.equal(q.playNext(song('2')),false);
- assert.equal(q.position.value,5);
- assert.equal(q.entries.value.length,3);
- assert.deepEqual(f.calls,['1']);
+ // 单曲循环自动结束仍重播当前曲，手动下一首按手动待播顺序依次播放并逐个清除待播标记
  q.setMode('repeat_one');
  await q.advance(true);
  assert.equal(f.calls.at(-1),'1');
  await q.next();
+ assert.equal(q.current.value,replayCurrentKey);
+ assert.deepEqual(q.navigation.upNextKeys,[mermaidKey,huahaiUpNextKey]);
+ await q.next();
+ assert.equal(q.current.value,mermaidKey);
+ assert.deepEqual(q.navigation.upNextKeys,[huahaiUpNextKey]);
+ await q.next();
+ assert.equal(q.current.value,huahaiUpNextKey);
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ // 手动待播播完后，顺序继续原本未播的 晴天(2) -> 枫(3) -> 原花海(4)
+ q.setMode('order');
+ await q.next();
  assert.equal(f.calls.at(-1),'2');
+ await q.next();
+ assert.equal(f.calls.at(-1),'3');
+ await q.next();
+ assert.equal(f.calls.at(-1),'4');
 
- // 3. 队列非空但 current 为空时，点击已有歌曲直接播放且不重复添加
+ // 3. 队列非空但 current 为空时，点击已有歌曲直接播放且不重复添加、不留待播标记
  await q.remove(q.current.value);
  assert.equal(q.current.value,null);
  const countBefore=q.entries.value.length;
  assert.equal(q.playNext(song('3')),true);
  assert.equal(q.entries.value.length,countBefore);
- assert.equal(q.current.value,q.key(song('3')));
- assert.equal(f.calls.at(-1),'3');
- assert.equal(q.navigation.upNextKeys.includes(q.key(song('3'))),false);
+ assert.equal(q.currentSong.value.identity.platformId,'3');
+ assert.equal(q.navigation.upNextKeys.length,0);
  f.close();
 });
 
-test('空队列下一首自动播放覆盖桌面本地歌曲、快速双击防重入与清空队列防复活', async () => {
- // 1. 桌面本地歌曲空队列点击下一首立即播放，且普通 add 仍不自动播放
+test('播放全部不污染手动待播标志，后续插入下一首与展示顺序及播完续接一致', async () => {
+ const f=fixture(), q=f.queue;
+ q.add(song('99'));
+ await q.playAll([song('1'),song('2'),song('3')]);
+ // 播放全部的普通条目不显示手动待播标志
+ assert.deepEqual(q.entries.value.map(e=>e.track.platformId),['1','2','3','99']);
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ // 插入手动下一首 88 后，队列为 [1(current), 88(upNext), 2, 3, 99]
+ assert.equal(q.playNext(song('88')),true);
+ assert.deepEqual(q.entries.value.map(e=>e.track.platformId),['1','88','2','3','99']);
+ assert.deepEqual(q.navigation.upNextKeys,[q.entries.value[1].key]);
+ // 随机模式下手动下一首依然优先
+ q.setMode('shuffle');
+ await q.next();
+ assert.equal(f.calls.at(-1),'88');
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ // 切回顺序播放后继续播 2 -> 3 -> 99，不跳过任何普通条目
+ q.setMode('order');
+ await q.next();
+ assert.equal(f.calls.at(-1),'2');
+ await q.next();
+ assert.equal(f.calls.at(-1),'3');
+ await q.next();
+ assert.equal(f.calls.at(-1),'99');
+ f.close();
+});
+
+test('重复条目独立移除与历史导航，V3 持久化同时兼容旧快照与新重复条目', async () => {
+ let raw=null;
+ const storage={getItem:()=>raw,setItem:(_key,value)=>{raw=value;}};
+ const f=fixture(storage), q=f.queue;
+ await q.select(song('1'));
+ q.add(song('2'));
+ assert.equal(q.playNext(song('2')),true);
+ const [firstKey,upNextDupKey,origDupKey]=q.entries.value.map(e=>e.key);
+ assert.notEqual(upNextDupKey,origDupKey);
+ // 移除重复待播条目时同步清理 upNextKeys，且不影响原条目
+ await q.remove(upNextDupKey);
+ assert.deepEqual(q.navigation.upNextKeys,[]);
+ assert.deepEqual(q.entries.value.map(e=>e.key),[firstKey,origDupKey]);
+
+ // 再次添加重复待播条目并刷新恢复，独立条目与手动待播状态均正确恢复
+ assert.equal(q.playNext(song('2')),true);
+ const dupKey2=q.entries.value[1].key;
+ assert.ok(raw);
+ f.close();
+
+ const restored=fixture(storage);
+ assert.deepEqual(restored.queue.entries.value.map(e=>e.key),[firstKey,dupKey2,origDupKey]);
+ assert.deepEqual(restored.queue.navigation.upNextKeys,[dupKey2]);
+ assert.equal(restored.queue.current.value,firstKey);
+ restored.close();
+
+ // 旧 V3 快照（条目不含 key 字段）平滑兼容，不清空原有队列
+ raw=JSON.stringify({
+   schemaVersion:3,
+   queue:[
+     {track:{providerId:'kuwo',platformId:'10'},metadata:{title:'旧曲1',artist:'甲',album:'',durationSeconds:120,cover:null}},
+     {track:{providerId:'kuwo',platformId:'20'},metadata:{title:'旧曲2',artist:'乙',album:'',durationSeconds:180,cover:null}},
+   ],
+   currentQueueKey:JSON.stringify(['kuwo','10']),
+   navigation:{mode:'order',bag:[],history:[JSON.stringify(['kuwo','10'])],historyIndex:0,upNextKeys:[JSON.stringify(['kuwo','20'])]},
+   position:15,
+ });
+ const legacy=fixture(storage);
+ assert.deepEqual(legacy.queue.entries.value.map(e=>e.track.platformId),['10','20']);
+ assert.equal(legacy.queue.current.value,JSON.stringify(['kuwo','10']));
+ assert.deepEqual(legacy.queue.navigation.upNextKeys,[JSON.stringify(['kuwo','20'])]);
+ legacy.close();
+});
+
+test('空队列下一首自动播放覆盖桌面本地歌曲、暂停加载不打断与清空队列防复活', async () => {
  const localId='b'.repeat(64);
  const localId2='c'.repeat(64);
  const opened=[];
@@ -62,17 +163,18 @@ test('空队列下一首自动播放覆盖桌面本地歌曲、快速双击防�
    ()=>true,
    ()=>0,
  ));
+ // 普通 add 不触发自动播放
  q.add(local(localId2));
  assert.deepEqual(opened,[]);
- // 当前队列非空但 current 为空，对本地歌曲点击 playNext 立即播放；快速双击不重复打开
+ // 队列非空但 current 为空，对本地歌曲点击 playNext 立即播放
  assert.equal(q.playNext(local(localId)),true);
- assert.equal(q.playNext(local(localId)),false);
  assert.deepEqual(opened,[localId]);
  assert.deepEqual(q.navigation.upNextKeys,[]);
- // 正在加载中点击另一首不打断当前加载，仅排入下一首
+ // 正在加载中点击另一首本地歌曲不打断当前加载，在正后方插入独立手动待播条目
  assert.equal(q.playNext(local(localId2)),true);
  assert.deepEqual(opened,[localId]);
- assert.deepEqual(q.navigation.upNextKeys,[q.key(local(localId2))]);
+ assert.equal(q.entries.value.length,3);
+ assert.equal(q.navigation.upNextKeys.length,1);
  // 清空队列后旧异步打开完成不会恢复已清空歌曲或提交错误历史
  await q.clear();
  releaseFirst();

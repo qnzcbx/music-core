@@ -1,6 +1,14 @@
-import type { TrackIdentity } from '../types/core';
+import type { MediaRepresentation, TrackIdentity } from '../types/core';
 
-type Session = { playbackId: string; streamUrl: string; identity: TrackIdentity; expiresInSeconds: number };
+type Session = {
+  playbackId: string;
+  streamUrl: string;
+  identity: TrackIdentity;
+  expiresInSeconds: number;
+  playbackSource?: 'downloaded' | 'online';
+  localFileId?: string | null;
+  representation?: MediaRepresentation | null;
+};
 
 export class RecoveryPlayer {
   constructor(audio: HTMLAudioElement, options: {

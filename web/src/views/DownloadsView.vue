@@ -49,7 +49,7 @@ const removal = ref<SavedDownloadFile | null>(null),
   removing = ref(false),
   removeError = ref('');
 function play(file: SavedDownloadFile) {
-  if (player.selectedId.value === JSON.stringify(['local', file.fileId])) void player.toggle();
+  if (player.selectedLocalFileId.value === file.fileId) void player.toggle();
   else void player.selectLocal(file, taskFor(file));
 }
 function confirm(file: SavedDownloadFile) {
@@ -161,7 +161,7 @@ onMounted(() => {
       <DownloadItem
         v-for="file in visibleFiles"
         :key="file.fileId"
-        :current="player.selectedId.value === JSON.stringify(['local', file.fileId])"
+        :current="player.selectedLocalFileId.value === file.fileId"
         :playing="player.playing.value"
         :busy="['opening', 'positioning'].includes(player.phase.value)"
         @play="play(file)"

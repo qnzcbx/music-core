@@ -55,6 +55,14 @@ interface PersistentPlayerState {
   position?: number;
   navigation: PersistedPlayer['navigation'];
 }
+function entryKey(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!cleaned || cleaned.length > 128) return fallback;
+  if (/https?:\/\/|\/api\/|token|cookie|auth|signature|secret/i.test(cleaned)) return fallback;
+  return cleaned;
+}
+
 function normalize(input: ObjectValue): PersistedPlayer {
   const queue: PlayableQueueEntry[] = [],
     seen = new Set<string>();
@@ -64,7 +72,9 @@ function normalize(input: ObjectValue): PersistedPlayer {
       meta = object(row.metadata);
     if (row.kind === 'local') {
       if (typeof row.fileId !== 'string' || !/^[a-f0-9]{64}$/.test(row.fileId)) continue;
-      const key = JSON.stringify(['local', row.fileId]);
+      // 兼容旧 V3 快照（无独立 key 时退回稳定文件键），新快照保留独立 QueueEntryId 以支持重复待播条目。
+      const fallbackKey = JSON.stringify(['local', row.fileId]);
+      const key = entryKey(row.key, fallbackKey);
       if (seen.has(key)) continue;
       seen.add(key);
       queue.push({
@@ -89,7 +99,8 @@ function normalize(input: ObjectValue): PersistedPlayer {
     }
     if (!isTrackIdentity(track)) continue;
     const identity = { providerId: track.providerId, platformId: track.platformId };
-    const key = queueKey(identity);
+    const fallbackKey = queueKey(identity);
+    const key = entryKey(row.key, fallbackKey);
     if (seen.has(key)) continue;
     seen.add(key);
     queue.push({
@@ -168,6 +179,7 @@ export function encodePlayer(state: PersistentPlayerState): string {
   return JSON.stringify(
     normalize({
       queue: state.queue.slice(0, MAX_QUEUE).map((entry) => ({
+        key: entry.key,
         ...('kind' in entry
           ? { kind: 'local', fileId: entry.fileId }
           : { track: { providerId: entry.track.providerId, platformId: entry.track.platformId } }),

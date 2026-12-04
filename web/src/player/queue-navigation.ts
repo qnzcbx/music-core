@@ -57,7 +57,8 @@ export function createQueueNavigation(random = Math.random) {
     next(keys: string[], current: string | null, ended = false, removedIndex?: number, preview = false): QueueStep | undefined {
       if (!keys.length) return;
       if (ended && this.mode === 'repeat_one' && current) return { key: current };
-      if (this.upNextKeys[0]) return { key:this.upNextKeys[0],priority:true };
+      const manualNext = this.upNextKeys.find((key) => key !== current);
+      if (manualNext) return { key: manualNext, priority: true };
       if (removedIndex === undefined && this.historyIndex < this.history.length - 1) {
         const index = this.historyIndex + 1;
         return { key: this.history[index]!, historyIndex: index };

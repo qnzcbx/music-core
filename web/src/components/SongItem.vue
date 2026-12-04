@@ -157,8 +157,8 @@ function download() {
           </DropdownMenuItem>
           <DropdownMenuItem
             class="mode-option"
-            :disabled="!player.queue.entries.value.some((e) => e.key === player.queue.key(song))"
-            @select="player.queue.remove(player.queue.key(song))"
+            :disabled="!player.queue.hasSong(song)"
+            @select="player.queue.removeSong(song)"
           >
             从队列移除
           </DropdownMenuItem>

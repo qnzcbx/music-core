@@ -11,6 +11,7 @@ import DownloadStateIcon from '../DownloadStateIcon.vue';
 import type { QueueEntry } from '../../types/music';
 import CoverArt from '../CoverArt.vue';
 import TrashIcon from '~icons/lucide/trash-2';
+import ListStartIcon from '~icons/lucide/list-start';
 import OrderIcon from '~icons/lucide/list-ordered';
 import RepeatIcon from '~icons/lucide/repeat';
 import RepeatOneIcon from '~icons/lucide/repeat-1';
@@ -18,6 +19,7 @@ import ShuffleIcon from '~icons/lucide/shuffle';
 
 const { player, downloads, coverRevision } = useCoreClient();
 const { entries, current, navigation } = player.queue;
+const manualUpNext = computed(() => new Set(navigation.upNextKeys));
 // 运行时的 URL 仅用于展示，绝不并入持久化的队列元数据。
 const cachedCovers = shallowRef(new Map<string, string>());
 
@@ -176,6 +178,16 @@ function downloadEntry(entry: QueueEntry) {
           >
             <DownloadStateIcon :identity="entry.track" />
           </button>
+          <span
+            v-if="entry.key !== current && manualUpNext.has(entry.key)"
+            class="queue-up-next"
+            title="优先待播"
+            role="img"
+            aria-label="优先待播"
+            data-up-next="true"
+          >
+            <ListStartIcon aria-hidden="true" />
+          </span>
           <button
             class="queue-remove"
             :aria-label="`移除 ${entry.metadata.title}`"
@@ -281,5 +293,17 @@ function downloadEntry(entry: QueueEntry) {
 .queue-download :deep(svg) {
   width: 18px;
   height: 18px;
+}
+.queue-up-next {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--app-text-muted);
+}
+.queue-up-next :deep(svg) {
+  width: 15px;
+  height: 15px;
 }
 </style>

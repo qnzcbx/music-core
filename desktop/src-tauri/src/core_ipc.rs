@@ -422,6 +422,50 @@ async fn download_settings(state: &Desktop, naming: Option<Naming>) -> Result<Va
         .map_err(|_| "download_history_unavailable")?
 }
 
+async fn open_track_playback<F, Fut>(
+    downloads: &crate::downloads::Downloads,
+    sessions: &sessions::Sessions,
+    port: u16,
+    identity: Value,
+    online_resolve: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<(provider::Media, String, fallback::IdentityEvidence), String>>,
+{
+    let lookup_downloads = downloads.clone();
+    let lookup_identity = identity.clone();
+    let downloaded = tauri::async_runtime::spawn_blocking(move || {
+        lookup_downloads.preferred_downloaded_playback(&lookup_identity)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(hit) = downloaded {
+        let id = sessions.insert_track_local(identity.clone(), hit.path, hit.mime);
+        return Ok(json!({
+            "playbackId": id,
+            "streamUrl": format!("http://127.0.0.1:{port}/api/playback/{id}/stream"),
+            "expiresInSeconds": 120,
+            "identity": identity,
+            "playbackSource": "downloaded",
+            "localFileId": hit.file_id,
+            "representation": hit.representation,
+        }));
+    }
+
+    let (media, route, _) = online_resolve(identity.clone()).await?;
+    let id = sessions.insert_track_media(identity.clone(), route, media);
+    Ok(json!({
+        "playbackId": id,
+        "streamUrl": format!("http://127.0.0.1:{port}/api/playback/{id}/stream"),
+        "expiresInSeconds": 120,
+        "identity": identity,
+        "playbackSource": "online",
+    }))
+}
+
 #[tauri::command]
 pub(crate) async fn core_request(
     window: tauri::WebviewWindow,
@@ -716,17 +760,16 @@ async fn dispatch(state: &Desktop, request: Operation) -> Result<Value, String> 
         }
         PlaybackOpen(input) => {
             let identity = input.identity.checked()?;
-            let (media, route, _) =
-                fallback::resolve(&state.client, &state.fallbacks, &identity).await?;
-            let id = state
-                .sessions
-                .insert_track_media(identity.clone(), route, media);
-            Ok(json!({
-                "playbackId": id,
-                "streamUrl": format!("http://127.0.0.1:{}/api/playback/{id}/stream", state.port),
-                "expiresInSeconds": 120,
-                "identity": identity
-            }))
+            let client = state.client.clone();
+            let fallbacks = &state.fallbacks;
+            open_track_playback(
+                &state.downloads,
+                &state.sessions,
+                state.port,
+                identity,
+                |id| async move { fallback::resolve(&client, fallbacks, &id).await },
+            )
+            .await
         }
         DownloadCancel(input) => {
             state
@@ -799,5 +842,155 @@ mod tests {
         assert_eq!(fault.code, "playback_expired");
         assert_eq!(fault.status, 410);
         assert!(!fault.retryable);
+    }
+
+    #[tokio::test]
+    async fn playback_open_prefers_best_verified_downloaded_file_with_zero_online_calls() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        fn mp3_bytes(bitrate_byte: u8, frame_len: usize) -> Vec<u8> {
+            let mut frame = vec![0u8; frame_len];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, bitrate_byte, 0x00]);
+            frame.repeat(12)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(&dir.path().join("music-core.sqlite3")).unwrap();
+        let downloads = crate::downloads::Downloads::with_database(db.clone(), dir.path().to_path_buf());
+        let sessions = sessions::Sessions::new();
+        let client = reqwest::Client::new();
+        let port = crate::transport::start(crate::transport::Transport {
+            sessions: sessions.clone(),
+            client: client.clone(),
+        })
+        .await
+        .unwrap();
+
+        let target = json!({"providerId": "qq", "platformId": "002Px9gW4PaMli"});
+        let other_version = json!({"providerId": "qq", "platformId": "003VVBVj17bI1J"});
+        let online_calls = Arc::new(AtomicUsize::new(0));
+
+        let run_open = |id: Value| {
+            let downloads = downloads.clone();
+            let sessions = sessions.clone();
+            let online_calls = online_calls.clone();
+            async move {
+                open_track_playback(&downloads, &sessions, port, id, |_| async move {
+                    online_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        provider::Media {
+                            url: "https://ws.stream.qqmusic.qq.com/online.m4a".into(),
+                            headers: Default::default(),
+                        },
+                        "official".into(),
+                        fallback::IdentityEvidence::Native,
+                    ))
+                })
+                .await
+            }
+        };
+
+        // 1. 未下载时走原有在线解析
+        let first = run_open(target.clone()).await.unwrap();
+        assert_eq!(first["playbackSource"], "online");
+        assert_eq!(online_calls.load(Ordering::SeqCst), 1);
+
+        // 2. 写入标准品质（128 kbps MP3）下载成品 → 命中本地，上游调用次数不增加
+        let std_path = dir.path().join("qiyu-std.mp3");
+        let std_raw = mp3_bytes(0x90, 417);
+        std::fs::write(&std_path, &std_raw).unwrap();
+        downloads
+            .access_history(|h| {
+                h.add(crate::download_history::SavedDownload {
+                    id: "dl-std".into(),
+                    identity: target.clone(),
+                    title: "这世界那么多人 (Live|典藏)".into(),
+                    artist: "齐豫".into(),
+                    path: std_path.clone(),
+                    format: "mp3".into(),
+                    size_bytes: std_raw.len() as u64,
+                    saved_at: 1000,
+                    source_preserved: false,
+                })
+            })
+            .unwrap();
+
+        let hit_std = run_open(target.clone()).await.unwrap();
+        assert_eq!(hit_std["playbackSource"], "downloaded");
+        assert_eq!(hit_std["identity"], target);
+        assert_eq!(hit_std["representation"]["codec"], "mp3");
+        assert!(hit_std["representation"]["bitrateBps"]
+            .as_u64()
+            .is_some_and(|rate| rate.abs_diff(128_000) <= 1_000));
+        assert!(!hit_std.to_string().contains("qiyu-std.mp3"));
+        assert_eq!(online_calls.load(Ordering::SeqCst), 1);
+
+        // 3. 验证 Axum 本地流式传输 HEAD / Range 206 / 416 与关闭后 410
+        let stream_url = hit_std["streamUrl"].as_str().unwrap();
+        let head = client.head(stream_url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], std_raw.len().to_string());
+        let partial = client
+            .get(stream_url)
+            .header("range", "bytes=0-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), 206);
+        assert_eq!(partial.bytes().await.unwrap().len(), 16);
+        let oob = client
+            .get(stream_url)
+            .header("range", format!("bytes={}-", std_raw.len()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob.status(), 416);
+        sessions.close(hit_std["playbackId"].as_str().unwrap());
+        assert_eq!(client.get(stream_url).send().await.unwrap().status(), 410);
+
+        // 4. 同名不同版本（Live 普通版）绝不误命中典藏版下载文件
+        let diff_ver = run_open(other_version).await.unwrap();
+        assert_eq!(diff_ver["playbackSource"], "online");
+        assert_eq!(online_calls.load(Ordering::SeqCst), 2);
+
+        // 5. 同曲再下载更高品质（320 kbps MP3）→ 优先选 320 kbps（即使 saved_at 更早也按品质胜出）
+        let high_path = dir.path().join("qiyu-high.mp3");
+        let high_raw = mp3_bytes(0xE0, 1044);
+        std::fs::write(&high_path, &high_raw).unwrap();
+        downloads
+            .access_history(|h| {
+                h.add(crate::download_history::SavedDownload {
+                    id: "dl-high".into(),
+                    identity: target.clone(),
+                    title: "这世界那么多人 (Live|典藏)".into(),
+                    artist: "齐豫".into(),
+                    path: high_path.clone(),
+                    format: "mp3".into(),
+                    size_bytes: high_raw.len() as u64,
+                    saved_at: 900,
+                    source_preserved: false,
+                })
+            })
+            .unwrap();
+        let hit_high = run_open(target.clone()).await.unwrap();
+        assert_eq!(hit_high["playbackSource"], "downloaded");
+        assert!(hit_high["representation"]["bitrateBps"]
+            .as_u64()
+            .is_some_and(|rate| rate.abs_diff(320_000) <= 1_000));
+        assert_eq!(online_calls.load(Ordering::SeqCst), 2);
+        sessions.close(hit_high["playbackId"].as_str().unwrap());
+
+        // 6. 高品质文件被删除/损坏且标准品质被排除后，下一次打开平滑回退在线解析
+        std::fs::remove_file(&high_path).unwrap();
+        let std_id = local_library::path_key(&std_path);
+        downloads
+            .access_history(|h| h.remove_song(&std_path, &std_id))
+            .unwrap();
+        let fallback_online = run_open(target).await.unwrap();
+        assert_eq!(fallback_online["playbackSource"], "online");
+        assert_eq!(online_calls.load(Ordering::SeqCst), 3);
     }
 }

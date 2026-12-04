@@ -96,6 +96,16 @@ fn suggested_name(recording: &Recording, naming: Naming) -> String {
         });
     format!("{}{clean}.mp3", if reserved { "_" } else { "" })
 }
+type QualityCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct DownloadedPlayback {
+    pub path: PathBuf,
+    pub mime: &'static str,
+    pub file_id: String,
+    pub representation: Value,
+}
+
 #[derive(Clone, Default)]
 pub struct Downloads {
     recordings: Arc<Mutex<HashMap<String, Recording>>>,
@@ -106,6 +116,7 @@ pub struct Downloads {
     history: Option<Arc<Mutex<crate::download_history::History>>>,
     pub media_covers: crate::covers::Covers,
     pub sessions: Option<crate::sessions::Sessions>,
+    local_quality_cache: Arc<Mutex<HashMap<QualityCacheKey, Option<Value>>>>,
 }
 fn key(identity: &Value) -> String {
     format!(
@@ -568,6 +579,125 @@ fn full_response_size(
     }
 }
 impl Downloads {
+    fn inspect_downloaded_quality(
+        &self,
+        canonical: &Path,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Option<Value> {
+        let cache_key = (canonical.to_path_buf(), size, modified);
+        if let Some(cached) = self.local_quality_cache.lock().unwrap().get(&cache_key) {
+            return cached.clone();
+        }
+        let inspected = crate::download_media::inspect_original(canonical, "auto").ok();
+        let mut cache = self.local_quality_cache.lock().unwrap();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(cache_key, inspected.clone());
+        inspected
+    }
+
+    /// 依据正式 TrackIdentity 优先挑选最佳可播放的已发布下载成品；严禁按歌名/文件名模糊匹配。
+    pub(crate) fn preferred_downloaded_playback(
+        &self,
+        identity: &Value,
+    ) -> Option<DownloadedPlayback> {
+        let (provider_id, platform_id) = common::identity(identity)?;
+        let (records, excluded) = self
+            .access_history(|history| {
+                history.reconcile();
+                history.for_track(provider_id, platform_id)
+            })
+            .ok()?;
+        if records.is_empty() {
+            return None;
+        }
+        let mut best: Option<((u8, u64, u64, u64, usize), DownloadedPlayback)> = None;
+        let mut seen_paths = std::collections::HashSet::new();
+        for (idx, record) in records.into_iter().enumerate() {
+            // 仅接受正式发布的完整音频，拒绝 .part 等临时产物。
+            if record
+                .path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+            {
+                continue;
+            }
+            let Ok(sym) = std::fs::symlink_metadata(&record.path) else {
+                continue;
+            };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if sym.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+            }
+            #[cfg(not(windows))]
+            if sym.file_type().is_symlink() {
+                continue;
+            }
+            if !sym.is_file() || sym.len() == 0 || sym.len() != record.size_bytes {
+                continue;
+            }
+            let Ok(canonical) = record.path.canonicalize() else {
+                continue;
+            };
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
+            let file_id = crate::local_library::path_key(&canonical);
+            let raw_key = crate::local_library::key(&record.path);
+            if excluded.contains(&file_id) || excluded.contains(&raw_key) {
+                continue;
+            }
+            let modified = sym.modified().ok();
+            let Some(rep) = self.inspect_downloaded_quality(&canonical, sym.len(), modified) else {
+                continue;
+            };
+            let mime = match rep["extension"].as_str() {
+                Some("mp3") => "audio/mpeg",
+                Some("flac") => "audio/flac",
+                Some("m4a") => "audio/mp4",
+                _ => continue,
+            };
+            let lossless = rep["lossless"] == true;
+            let bitrate = rep["bitrateBps"].as_u64().unwrap_or(0);
+            let sample_rate = rep["sampleRateHz"].as_u64().unwrap_or(0);
+            let tier = if lossless {
+                3u8
+            } else if crate::download_media::satisfies(&rep, "high") {
+                2u8
+            } else if crate::download_media::satisfies(&rep, "standard") {
+                1u8
+            } else {
+                0u8
+            };
+            let primary_metric = if lossless { sample_rate } else { bitrate };
+            let secondary_metric = if lossless { 0 } else { sample_rate };
+            // 品质优先级：已验证无损 > 已验证高品质有损 > 已验证标准有损 > 最近保存 > 数据库最新记录。
+            let rank = (
+                tier,
+                primary_metric,
+                secondary_metric,
+                record.saved_at,
+                usize::MAX - idx,
+            );
+            let candidate = DownloadedPlayback {
+                path: canonical,
+                mime,
+                file_id,
+                representation: rep,
+            };
+            if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                best = Some((rank, candidate));
+            }
+        }
+        best.map(|(_, hit)| hit)
+    }
+
     pub(crate) fn with_database(db: Database, default_directory: PathBuf) -> Self {
         Self {
             history: Some(Arc::new(Mutex::new(crate::download_history::History::new(

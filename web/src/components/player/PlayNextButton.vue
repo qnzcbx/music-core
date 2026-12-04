@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onScopeDispose } from 'vue';
+import { computed, nextTick, onScopeDispose } from 'vue';
 import gsap from 'gsap';
 import ListPlus from '~icons/lucide/list-plus';
 import { useCoreClient } from '../../composables/useCoreClient';
@@ -9,12 +9,17 @@ const props = defineProps<{ song: PlayableSong; disabled?: boolean }>();
 const { player } = useCoreClient();
 const animations = new Set<() => void>();
 let disposed = false;
+let handledEvent: Event | null = null;
+const queueFull = computed(() => player.queue.full.value && player.queue.current.value !== null);
+const label = computed(() => (queueFull.value ? '播放队列已满' : '下一首播放'));
 onScopeDispose(() => {
   disposed = true;
   animations.forEach((cancel) => cancel());
 });
 
 async function enqueue(event: MouseEvent) {
+  if (handledEvent === event) return;
+  handledEvent = event;
   if (!player.queue.playNext(props.song)) return;
   const from = (event.currentTarget as HTMLElement).getBoundingClientRect();
   await nextTick();
@@ -73,7 +78,7 @@ async function enqueue(event: MouseEvent) {
 </script>
 
 <template>
-  <button type="button" title="下一首播放" aria-label="下一首播放" :disabled="disabled" @click.stop="enqueue">
+  <button type="button" :title="label" :aria-label="label" :disabled="disabled || queueFull" @click.stop="enqueue">
     <ListPlus aria-hidden="true" />
   </button>
 </template>

@@ -210,6 +210,33 @@ impl History {
         )
     }
 
+    /// 按正式 TrackIdentity（provider_id + platform_id）走 downloads_by_track 索引查询成品，不扫描整库。
+    pub(crate) fn for_track(
+        &self,
+        provider_id: &str,
+        platform_id: &str,
+    ) -> Result<(Vec<SavedDownload>, BTreeSet<String>), String> {
+        let db = self.db.lock();
+        let records = self.records(
+            &db,
+            "WHERE d.provider_id=?1 AND d.platform_id=?2",
+            params![provider_id, platform_id],
+        )?;
+        if records.is_empty() {
+            return Ok((records, BTreeSet::new()));
+        }
+        let mut query = db
+            .prepare_cached("SELECT song_id FROM excluded_files")
+            .map_err(|_| UNAVAILABLE)?;
+        let mut excluded = query
+            .query_map([], |row| row.get(0))
+            .map_err(|_| UNAVAILABLE)?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()
+            .map_err(|_| UNAVAILABLE)?;
+        excluded.extend(self.pending_exclusions.iter().cloned());
+        Ok((records, excluded))
+    }
+
     pub(crate) fn snapshot(
         &self,
         db: &Connection,

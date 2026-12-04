@@ -31,10 +31,26 @@ export function useQueue(
   } catch {
     /* 存储不可用时保留本次页面队列。 */
   }
-  const entryFrom = (song: PlayableSong): PlayableQueueEntry =>
+  let entrySequence = 0;
+  const songKey = (song: PlayableSong): string =>
+    isLocalSong(song) ? JSON.stringify(['local', song.fileId]) : queueEntryFrom(song).key;
+  const entrySongKey = (entry: PlayableQueueEntry): string =>
+    'kind' in entry
+      ? JSON.stringify(['local', entry.fileId])
+      : JSON.stringify([entry.track.providerId, entry.track.platformId]);
+  function nextUniqueKey(existingKeys: Set<string>): string {
+    const rand =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? () => `q:${globalThis.crypto.randomUUID()}`
+        : () => `q:${Date.now().toString(36)}-${(++entrySequence).toString(36)}`;
+    let candidate = rand();
+    while (existingKeys.has(candidate)) candidate = `q:${Date.now().toString(36)}-${(++entrySequence).toString(36)}`;
+    return candidate;
+  }
+  const entryFrom = (song: PlayableSong, key?: string): PlayableQueueEntry =>
     isLocalSong(song)
       ? {
-          key: JSON.stringify(['local', song.fileId]),
+          key: key ?? JSON.stringify(['local', song.fileId]),
           kind: 'local',
           fileId: song.fileId,
           metadata: {
@@ -45,14 +61,15 @@ export function useQueue(
             durationSeconds: song.duration,
           },
         }
-      : queueEntryFrom(song);
+      : { ...queueEntryFrom(song), ...(key ? { key } : {}) };
   const keys = () => entries.value.map((e) => e.key);
   function sync() {
     navigation.sync(keys(), current.value);
   }
   function add(song: PlayableSong) {
     const entry = entryFrom(song),
-      held = entries.value.find((e) => e.key === entry.key);
+      stable = entrySongKey(entry),
+      held = entries.value.find((e) => entrySongKey(e) === stable);
     if (held) {
       held.metadata = entry.metadata;
       return held;
@@ -104,59 +121,84 @@ export function useQueue(
   }
   function playNext(song: PlayableSong) {
     if (!hasPlayableIdentity(song)) return false;
-    const key = entryFrom(song).key;
-    const hasCurrent =
-      current.value !== null && entries.value.some((item) => item.key === current.value);
-    if (hasCurrent && (key === current.value || key === navigation.upNextKeys[0])) return false;
+    const currentIndex =
+      current.value !== null ? entries.value.findIndex((item) => item.key === current.value) : -1;
+    const hasCurrent = currentIndex >= 0;
     persistence.pause();
     let opening: Promise<void> | undefined;
     try {
-      const entry = add(song);
-      if (!entry) return false;
       if (!hasCurrent) {
-        // 队列为空或无当前歌曲时立即开始播放，且不把当前歌曲留在 upNextKeys 中。
-        navigation.upNextKeys = navigation.upNextKeys.filter((item) => item !== key);
+        // 队列为空或无当前条目时：复用已有条目或新增，并立即开始播放，不残留手动待播标记。
+        const entry = add(song);
+        if (!entry) return false;
+        navigation.upNextKeys = navigation.upNextKeys.filter((item) => item !== entry.key);
         opening = choose(entry);
       } else {
-        navigation.upNextKeys = [key, ...navigation.upNextKeys.filter((item) => item !== key)];
+        // 已有当前条目时：保留原条目，新建独立 QueueEntryId 插入当前条目正后方并置顶手动待播。
+        if (entries.value.length >= MAX_QUEUE) return false;
+        const usedKeys = new Set(entries.value.map((item) => item.key));
+        const entry = entryFrom(song, nextUniqueKey(usedKeys));
+        entries.value.splice(currentIndex + 1, 0, entry);
+        sync();
+        navigation.upNextKeys = [entry.key, ...navigation.upNextKeys.filter((item) => item !== entry.key)];
       }
     } finally {
       persistence.resume();
     }
+    persistSnapshot();
     if (opening) void opening.catch(() => {});
     return true;
   }
   async function playAll(songs: readonly PlayableSong[]) {
-    const existing = new Map(entries.value.map((entry) => [entry.key, entry]));
+    const existingBySong = new Map<string, PlayableQueueEntry>();
+    for (const entry of entries.value) {
+      const stable = entrySongKey(entry);
+      if (!existingBySong.has(stable)) existingBySong.set(stable, entry);
+    }
     const batch = new Map<string, PlayableQueueEntry>();
     const skippedKeys = new Set<string>();
+    let totalCount = entries.value.length;
     for (const song of songs) {
       if (!hasPlayableIdentity(song)) continue;
-      const entry = entryFrom(song);
-      if (batch.has(entry.key)) continue;
-      if (!existing.has(entry.key) && existing.size >= MAX_QUEUE) {
-        skippedKeys.add(entry.key);
+      const stable = songKey(song);
+      if (batch.has(stable)) continue;
+      const held = existingBySong.get(stable);
+      if (held) {
+        held.metadata = entryFrom(song).metadata;
+        batch.set(stable, held);
         continue;
       }
-      batch.set(entry.key, entry);
-      existing.set(entry.key, entry);
+      if (totalCount >= MAX_QUEUE) {
+        skippedKeys.add(stable);
+        continue;
+      }
+      const usedKeys = new Set([
+        ...entries.value.map((item) => item.key),
+        ...[...batch.values()].map((item) => item.key),
+      ]);
+      const freshKey = usedKeys.has(stable) ? nextUniqueKey(usedKeys) : stable;
+      const entry = entryFrom(song, freshKey);
+      batch.set(stable, entry);
+      totalCount++;
     }
     const skipped = skippedKeys.size;
-    const first = batch.values().next().value;
+    const batchEntries = [...batch.values()];
+    const first = batchEntries[0];
     if (!first) return { skipped };
+    const batchKeySet = new Set(batchEntries.map((item) => item.key));
+    const preserved = entries.value.filter((item) => !batchKeySet.has(item.key));
     let opening: Promise<void>;
     persistence.pause();
     try {
-      entries.value = [...existing.values()];
+      // 播放全部按批量相对顺序置于队列前段，不污染手动下一首 upNextKeys 标志。
+      entries.value = [...batchEntries, ...preserved];
+      navigation.upNextKeys = navigation.upNextKeys.filter((key) => !batchKeySet.has(key));
       sync();
-      navigation.upNextKeys = [
-        ...[...batch.keys()].slice(1),
-        ...navigation.upNextKeys.filter((key) => !batch.has(key)),
-      ];
       opening = choose(first);
     } finally {
       persistence.resume();
     }
+    persistSnapshot();
     await opening;
     return { skipped };
   }
@@ -174,6 +216,35 @@ export function useQueue(
   async function remove(key: string) {
     entries.value = entries.value.filter((e) => e.key !== key);
     if (current.value === key) {
+      current.value = null;
+      await stop();
+    }
+    sync();
+  }
+  function hasSong(song: PlayableSong) {
+    if (!hasPlayableIdentity(song)) return false;
+    const stable = songKey(song);
+    return entries.value.some((e) => entrySongKey(e) === stable);
+  }
+  async function removeSong(song: PlayableSong) {
+    if (!hasPlayableIdentity(song)) return;
+    const stable = songKey(song);
+    const matchingKeys = new Set(entries.value.filter((e) => entrySongKey(e) === stable).map((e) => e.key));
+    if (!matchingKeys.size) return;
+    entries.value = entries.value.filter((e) => !matchingKeys.has(e.key));
+    if (current.value && matchingKeys.has(current.value)) {
+      current.value = null;
+      await stop();
+    }
+    sync();
+  }
+  async function removeLocal(fileId: string) {
+    const matchingKeys = new Set(
+      entries.value.filter((e) => 'kind' in e && e.fileId === fileId).map((e) => e.key),
+    );
+    if (!matchingKeys.size) return;
+    entries.value = entries.value.filter((e) => !matchingKeys.has(e.key));
+    if (current.value && matchingKeys.has(current.value)) {
       current.value = null;
       await stop();
     }
@@ -199,23 +270,24 @@ export function useQueue(
     },
     { flush: 'sync' },
   );
+  function persistSnapshot() {
+    try {
+      storage?.setItem(
+        storageKey,
+        encodePlayer({
+          queue: entries.value,
+          currentQueueKey: current.value,
+          navigation,
+          position: position.value,
+        }),
+      );
+    } catch {
+      /* 不因配额或隐私模式中断播放。 */
+    }
+  }
   const persistence = watch(
     [entries, current, navigation, position],
-    () => {
-      try {
-        storage?.setItem(
-          storageKey,
-          encodePlayer({
-            queue: entries.value,
-            currentQueueKey: current.value,
-            navigation,
-            position: position.value,
-          }),
-        );
-      } catch {
-        /* 不因配额或隐私模式中断播放。 */
-      }
-    },
+    persistSnapshot,
     { deep: true, flush: 'sync' },
   );
   return {
@@ -233,6 +305,9 @@ export function useQueue(
     playAll,
     choose,
     remove,
+    hasSong,
+    removeSong,
+    removeLocal,
     clearPending,
     clear,
     setMode,
@@ -241,6 +316,7 @@ export function useQueue(
     previous,
     hasNext: computed(() => !!navigation.preview(keys(), current.value, false)),
     hasPrevious: computed(() => !!navigation.previous(current.value)),
-    key: (song: PlayableSong) => entryFrom(song).key,
+    full: computed(() => entries.value.length >= MAX_QUEUE),
+    key: (song: PlayableSong) => songKey(song),
   };
 }

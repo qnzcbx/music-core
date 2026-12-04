@@ -96,6 +96,22 @@ impl Sessions {
             })
     }
     pub fn insert_local(&self, path: std::path::PathBuf, mime: &'static str) -> String {
+        self.insert_local_entry(None, path, mime)
+    }
+    pub fn insert_track_local(
+        &self,
+        identity: serde_json::Value,
+        path: std::path::PathBuf,
+        mime: &'static str,
+    ) -> String {
+        self.insert_local_entry(Some(identity), path, mime)
+    }
+    fn insert_local_entry(
+        &self,
+        identity: Option<serde_json::Value>,
+        path: std::path::PathBuf,
+        mime: &'static str,
+    ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut sessions = self.0.lock().unwrap();
         let local = sessions
@@ -103,7 +119,7 @@ impl Sessions {
             .filter(|(_, session)| session.local.is_some());
         if local.clone().count() >= 16 {
             if let Some(oldest) = local
-                .min_by_key(|(_, session)| session.expires)
+                .min_by_key(|(_, session)| session.created)
                 .map(|(id, _)| id.clone())
             {
                 if let Some(session) = sessions.remove(&oldest) {
@@ -112,13 +128,14 @@ impl Sessions {
             }
         }
         let now = Instant::now();
+        let route = identity.as_ref().map(|_| "downloaded".to_owned());
         sessions.insert(
             id.clone(),
             Session {
                 url: String::new(),
                 headers: Default::default(),
-                identity: None,
-                route: None,
+                identity,
+                route,
                 created: now,
                 local: Some((path, mime)),
                 expires: now,
