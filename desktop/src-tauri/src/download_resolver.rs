@@ -226,6 +226,53 @@ async fn backup(
         headers: reqwest::header::HeaderMap::new(),
     })
 }
+fn normalize_title(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '（' => '(',
+            '）' => ')',
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn strip_trailing_parenthetical(value: &str) -> Option<&str> {
+    let trimmed = value.trim_end();
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let prefix = trimmed[..open].trim_end();
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+// QQ 搜索返回带括号版本后缀的 title，而 tang/xunhuisi 常返回官方基础歌名 name。
+// 仅在 MID 或官方详情链接已精确确认时允许基础歌名匹配，仍严格拦截任何冲突版本后缀。
+fn titles_match(source: &str, actual: &str, expected: &str, allow_qq_base_name: bool) -> bool {
+    let actual_norm = normalize_title(actual);
+    let expected_norm = normalize_title(expected);
+    if actual_norm.is_empty() || expected_norm.is_empty() {
+        return false;
+    }
+    if actual_norm == expected_norm {
+        return true;
+    }
+    if source != "qq" || !allow_qq_base_name {
+        return false;
+    }
+    let mut candidate = expected_norm.as_str();
+    while let Some(prefix) = strip_trailing_parenthetical(candidate) {
+        if actual_norm == prefix {
+            return true;
+        }
+        candidate = prefix;
+    }
+    false
+}
+
 pub fn parse(
     source: &str,
     route: &str,
@@ -247,15 +294,39 @@ pub fn parse(
     let identity_confirmed = fallback::response_identity_matches(source, route, payload, id)?;
     // 与 Python 启动配置一致，允许精确 ID 请求绑定；有回显时必须匹配，另核对版本元数据和整文件时长。
     if matches!(route, "tang" | "xunhuisi" | "jfjt") {
+        let mut xunhuisi_link_confirmed = false;
+        if route == "xunhuisi" {
+            if let Some(link) = payload.get("link").filter(|v| !v.is_null()) {
+                let url = reqwest::Url::parse(link.as_str().ok_or("source_verification_failed")?)
+                    .map_err(|_| "source_verification_failed")?;
+                if url.scheme() != "https"
+                    || url.host_str() != Some("y.qq.com")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.port().is_some()
+                    || url.path() != format!("/n/ryqq/songDetail/{id}")
+                {
+                    return Err("source_verification_failed".into());
+                }
+                xunhuisi_link_confirmed = true;
+            }
+        }
+        if route == "tang" && !identity_confirmed {
+            return Err("source_verification_failed".into());
+        }
         let (name, singer) = match route {
             "tang" => (&payload["song_name"], &payload["singer_name"]),
             "xunhuisi" => (&payload["title"], &payload["singer"]),
             _ => (&payload["name"], &payload["ar_name"]),
         };
-        let names_match = name.as_str().is_some_and(|s| {
-            s.split_whitespace().collect::<String>().to_lowercase()
-                == title.split_whitespace().collect::<String>().to_lowercase()
-        });
+        let allow_qq_base_name = match route {
+            "tang" => identity_confirmed,
+            "xunhuisi" => identity_confirmed || xunhuisi_link_confirmed,
+            _ => false,
+        };
+        let names_match = name
+            .as_str()
+            .is_some_and(|s| titles_match(source, s, title, allow_qq_base_name));
         let split_artists = |s: &str| {
             s.split(['/', ',', '、', '，', '&', ';'])
                 .map(|p| p.trim().to_lowercase())
@@ -265,20 +336,6 @@ pub fn parse(
         let actual = split_artists(singer.as_str().unwrap_or(""));
         let expected = split_artists(artist);
         if !names_match || actual.is_empty() || !actual.is_subset(&expected) {
-            return Err("source_verification_failed".into());
-        }
-        if route == "xunhuisi" {
-            if let Some(link) = payload.get("link").filter(|v| !v.is_null()) {
-                let url = reqwest::Url::parse(link.as_str().ok_or("source_verification_failed")?)
-                    .map_err(|_| "source_verification_failed")?;
-                if url.host_str() != Some("y.qq.com")
-                    || url.path() != format!("/n/ryqq/songDetail/{id}")
-                {
-                    return Err("source_verification_failed".into());
-                }
-            }
-        }
-        if route == "tang" && !identity_confirmed {
             return Err("source_verification_failed".into());
         }
     }
@@ -371,6 +428,103 @@ mod tests {
         )
         .is_err());
         assert!(parse("qq","tang","abc",&json!({"song_mid":"abc","song_name":"另一个版本","singer_name":"人","song_play_url":url}),"歌","人").is_err());
+    }
+
+    #[test]
+    fn qq_confirmed_mid_accepts_base_title_and_rejects_version_conflicts() {
+        let url = "https://isure6.stream.qqmusic.qq.com/fixture.flac";
+        let mid = "000TumlX3KJAyl";
+        // tang 精确匹配 song_mid 且返回基础歌名
+        assert!(parse(
+            "qq",
+            "tang",
+            mid,
+            &json!({"song_mid":mid,"song_name":"想你的365天","singer_name":"李佳薇","song_play_url_sq":url}),
+            "想你的365天 (Live|典藏)",
+            "李佳薇"
+        )
+        .is_ok());
+        assert!(parse(
+            "qq",
+            "tang",
+            "004CtIkc1xwVuc",
+            &json!({"song_mid":"004CtIkc1xwVuc","song_name":"七点钟","singer_name":"齐豫","song_play_url":url}),
+            "七点钟 (Live)",
+            "齐豫"
+        )
+        .is_ok());
+        // xunhuisi 精确匹配官方详情链接且返回基础歌名
+        assert!(parse(
+            "qq",
+            "xunhuisi",
+            mid,
+            &json!({"title":"想你的365天","singer":"李佳薇","link":format!("https://y.qq.com/n/ryqq/songDetail/{mid}"),"music_url":url}),
+            "想你的365天 (Live|典藏)",
+            "李佳薇"
+        )
+        .is_ok());
+        // 明确冲突版本、错歌手、无详情链接/MID 均拒绝
+        assert_eq!(
+            parse(
+                "qq",
+                "tang",
+                mid,
+                &json!({"song_mid":mid,"song_name":"想你的365天 (DJ版)","singer_name":"李佳薇","song_play_url_sq":url}),
+                "想你的365天 (Live)",
+                "李佳薇"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
+        assert_eq!(
+            parse(
+                "qq",
+                "tang",
+                "0039MnYb0qxYhV",
+                &json!({"song_mid":"0039MnYb0qxYhV","song_name":"晴天 (Live)","singer_name":"周杰伦","song_play_url_sq":url}),
+                "晴天",
+                "周杰伦"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
+        assert_eq!(
+            parse(
+                "qq",
+                "xunhuisi",
+                mid,
+                &json!({"title":"想你的365天","singer":"李佳薇","music_url":url}),
+                "想你的365天 (Live|典藏)",
+                "李佳薇"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
+        assert_eq!(
+            parse(
+                "qq",
+                "tang",
+                mid,
+                &json!({"song_mid":mid,"song_name":"想你的365天","singer_name":"李玟","song_play_url_sq":url}),
+                "想你的365天 (Live|典藏)",
+                "李佳薇"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
+        // 网易云 jfjt 仍要求完整标题一致，不剥离括号后缀
+        assert_eq!(
+            parse(
+                "netease",
+                "jfjt",
+                "2726883044",
+                &json!({"success":true,"data":{"id":"2726883044","name":"想你的365天","ar_name":"李佳薇","url":"https://m801.music.126.net/a.mp3"}}),
+                "想你的365天 (live)",
+                "李佳薇"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
     }
     #[tokio::test]
     #[ignore = "Tang整文件诊断；不发布成品"]

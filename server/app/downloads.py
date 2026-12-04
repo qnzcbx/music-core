@@ -31,6 +31,104 @@ from app.media_stream import validate_target, range_header, OwnedStream
 
 TERMINAL = {'completed', 'failed', 'cancelled'}
 ROOT = Path(__file__).resolve().parents[2] / 'downloads'
+AUTO_RECOVERABLE_CODES = (
+    ErrorCode.MEDIA_UNAVAILABLE,
+    ErrorCode.UPSTREAM_FAILURE,
+    ErrorCode.UPSTREAM_TIMEOUT,
+    ErrorCode.UPSTREAM_INVALID_RESPONSE,
+    ErrorCode.UNTRUSTED_MEDIA,
+    ErrorCode.PROVIDER_CONTEXT_REJECTED,
+    ErrorCode.MEDIA_EXPIRED,
+    ErrorCode.UPSTREAM_MEDIA_EXPIRED,
+)
+AUTO_ACTIVE_PROBE_TIMEOUT = 8
+AUTO_TIER_TIMEOUT = 20
+
+
+def active_playback_media(state, identity: TrackIdentity):
+    leases = getattr(state, 'playback_leases', None)
+    return leases.active_media_for(identity) if leases is not None else None
+
+
+async def probe_download_media(state, media, target_quality: str | None = None):
+    from app.core.media_probe import verify_media
+    rep = media.representation
+    if not (rep.codec and rep.sampleRateHz):
+        headers = {k: v.get_secret_value() for k, v in media.headers.items()}
+        rep = await verify_media(
+            state.http_client,
+            media.upstreamUrl.get_secret_value(),
+            media.identity.providerId,
+            detail=True,
+            headers=headers,
+        )
+    if target_quality is not None and not satisfies(rep, target_quality):
+        raise CoreError(ErrorCode.MEDIA_UNAVAILABLE)
+    return media.model_copy(update={'representation': rep})
+
+
+async def resolve_download_media(state, identity: TrackIdentity, quality: str, *, verify: bool = False):
+    """统一执行下载解析：显式品质不降档；Auto 遵循 当前播放版本 → 高品质 → 标准品质。"""
+    provider = provider_for(state, identity.providerId)
+    if quality != 'auto':
+        media = await provider.resolve(identity, ResolveOptions(purpose='download', providerQualityId=quality))
+        if media.identity != identity:
+            raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
+        if media.validUntil is not None and media.validUntil <= int(time() * 1000):
+            raise CoreError(ErrorCode.UPSTREAM_MEDIA_EXPIRED)
+        return await probe_download_media(state, media, quality) if verify else media
+
+    failure = None
+    active = active_playback_media(state, identity)
+    if active is not None:
+        try:
+            if active.identity != identity:
+                raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
+            if active.validUntil is not None and active.validUntil <= int(time() * 1000):
+                raise CoreError(ErrorCode.UPSTREAM_MEDIA_EXPIRED)
+            # 复用当前播放版本前，必须重新探查上游有效性与真实音频表示，不将播放成功等同于下载可用。
+            headers = {k: v.get_secret_value() for k, v in active.headers.items()}
+            from app.core.media_probe import verify_media
+            rep = await asyncio.wait_for(
+                verify_media(
+                    state.http_client,
+                    active.upstreamUrl.get_secret_value(),
+                    active.identity.providerId,
+                    detail=True,
+                    headers=headers,
+                ),
+                AUTO_ACTIVE_PROBE_TIMEOUT,
+            )
+            if not satisfies(rep, 'auto'):
+                raise CoreError(ErrorCode.MEDIA_UNAVAILABLE)
+            return active.model_copy(update={'representation': rep.model_copy(update={'providerQualityId': 'auto'})})
+        except CoreError as error:
+            if error.code not in AUTO_RECOVERABLE_CODES:
+                raise
+            failure = error
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            failure = CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+
+    for tier in ('high', 'standard'):
+        try:
+            media = await asyncio.wait_for(
+                provider.resolve(identity, ResolveOptions(purpose='download', providerQualityId=tier)),
+                AUTO_TIER_TIMEOUT,
+            )
+            if media.identity != identity:
+                raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
+            if media.validUntil is not None and media.validUntil <= int(time() * 1000):
+                raise CoreError(ErrorCode.UPSTREAM_MEDIA_EXPIRED)
+            if verify:
+                media = await probe_download_media(state, media, tier)
+            return media
+        except CoreError as error:
+            if error.code not in AUTO_RECOVERABLE_CODES:
+                raise
+            failure = error
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            failure = CoreError(ErrorCode.UPSTREAM_TIMEOUT)
+    raise failure or CoreError(ErrorCode.MEDIA_UNAVAILABLE)
 
 
 OutputMode=Literal['original','mp3_320','mp3_192']
@@ -557,11 +655,16 @@ class DownloadManager:
                 cached=getattr(self.state,'download_quality_cache',{})
                 # 只利用同身份、仍有效的已确认MP3摘要，不扫描其他来源或所有路线。
                 for quality in ('high','standard','auto'):
-                    value=cached.get((job.public.identity.providerId,job.public.identity.platformId,quality))
+                    active_key=active_playback_media(self.state,job.public.identity) if quality=='auto' else None
+                    cache_key=(job.public.identity.providerId,job.public.identity.platformId,'auto',active_key.id if active_key is not None else None) if quality=='auto' else (job.public.identity.providerId,job.public.identity.platformId,quality)
+                    value=cached.get(cache_key)
                     rep=value[1].get('representation') if value and value[0]>time() else None
                     if not rep or rep.get('codec')!='mp3' or abs((rep.get('bitrateBps') or 0)-bitrate)>1000:continue
                     try:
-                        candidate=await asyncio.wait_for(provider.resolve(job.public.identity,ResolveOptions(purpose='download',providerQualityId=None if quality=='auto' else quality)),8)
+                        if quality=='auto':
+                            candidate=await asyncio.wait_for(resolve_download_media(self.state,job.public.identity,'auto',verify=False),8)
+                        else:
+                            candidate=await asyncio.wait_for(provider.resolve(job.public.identity,ResolveOptions(purpose='download',providerQualityId=quality)),8)
                         if candidate.identity!=job.public.identity:raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
                         rep=candidate.representation
                         if not (rep.codec and rep.bitrateBps):
@@ -573,8 +676,8 @@ class DownloadManager:
                         if error.code not in (ErrorCode.MEDIA_UNAVAILABLE,ErrorCode.UPSTREAM_TIMEOUT,ErrorCode.UPSTREAM_FAILURE):raise
                     except asyncio.TimeoutError:pass
                     break
-            return await provider.resolve(job.public.identity,ResolveOptions(purpose='download',providerQualityId=None if job.public.quality=='auto' else job.public.quality))
-        media=await asyncio.wait_for(resolve_source(),25) if job.public.outputMode!='original' else await resolve_source()
+            return await resolve_download_media(self.state, job.public.identity, job.public.quality, verify=False)
+        media=await asyncio.wait_for(resolve_source(),50) if job.public.outputMode!='original' or job.public.quality=='auto' else await resolve_source()
         if media.identity != job.public.identity: raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
         if media.validUntil is not None and media.validUntil <= int(time()*1000):
             raise CoreError(ErrorCode.UPSTREAM_MEDIA_EXPIRED)
@@ -683,29 +786,22 @@ def download_router():
     async def options(body: DownloadRequest, request: Request):
         # 只缓存短期公开检测信息；确认下载必须重新解析，不保存签名媒体URL。
         from collections import OrderedDict
-        from app.core.media_probe import verify_media
         cache=getattr(request.app.state,'download_quality_cache',None)
         if cache is None:cache=request.app.state.download_quality_cache=OrderedDict()
-        key=(body.identity.providerId,body.identity.platformId,body.quality)
+        active=active_playback_media(request.app.state,body.identity) if body.quality=='auto' else None
+        key=(body.identity.providerId,body.identity.platformId,'auto',active.id if active is not None else None) if body.quality=='auto' else (body.identity.providerId,body.identity.platformId,body.quality)
         cached=cache.get(key)
         if cached and cached[0]>time():return cached[1]
         cache_until=[time()+30]
         async def detect():
-            media=await provider_for(request.app.state,body.identity.providerId).resolve(body.identity,
-                ResolveOptions(purpose='download',providerQualityId=None if body.quality=='auto' else body.quality))
-            if media.identity!=body.identity:raise CoreError(ErrorCode.UPSTREAM_INVALID_RESPONSE)
+            media=await resolve_download_media(request.app.state,body.identity,body.quality,verify=True)
             if media.validUntil is not None:
-                if media.validUntil<=int(time()*1000):raise CoreError(ErrorCode.UPSTREAM_MEDIA_EXPIRED)
                 cache_until[0]=min(cache_until[0],media.validUntil/1000)
             rep=media.representation
-            if not (rep.codec and rep.sampleRateHz):
-                rep=await verify_media(request.app.state.http_client,media.upstreamUrl.get_secret_value(),body.identity.providerId,detail=True,
-                    headers={k:v.get_secret_value() for k,v in media.headers.items()})
-            if not satisfies(rep,body.quality):raise CoreError(ErrorCode.MEDIA_UNAVAILABLE)
             from app.transcode import encoder_capability
             conversion=await encoder_capability() if rep.codec=='flac' and rep.lossless is True else None
             return {'quality':body.quality,'availability':'available','representation':rep.model_dump(),'errorCode':None,'conversion':conversion}
-        operation=asyncio.create_task(asyncio.wait_for(detect(),27))
+        operation=asyncio.create_task(asyncio.wait_for(detect(),50))
         async def disconnected():
             while not operation.done():
                 if await request.is_disconnected():operation.cancel();return

@@ -2,8 +2,8 @@
 from dataclasses import dataclass, field
 from secrets import token_urlsafe
 from threading import RLock
-from time import monotonic
-from app.models import ResolvedMedia
+from time import monotonic, time
+from app.models import ResolvedMedia, TrackIdentity
 from app.core.errors import CoreError, ErrorCode
 
 
@@ -133,3 +133,21 @@ class PlaybackLeases:
             if lease and lease.state == 'active':
                 self._retire(key,lease,'closed')
             self.sweep()
+
+    def active_media_for(self, identity: TrackIdentity) -> ResolvedMedia | None:
+        """返回与目标身份完全一致的最新活跃播放媒体，仅限进程内内存使用。"""
+        with self.store.lock:
+            self.sweep()
+            now_ms = int(time() * 1000)
+            chosen = None
+            for lease in self.entries.values():
+                if lease.state != 'active':
+                    continue
+                record = self.store.records.get(lease.media_id)
+                if record is None or record.media.identity != identity:
+                    continue
+                if record.media.validUntil is not None and record.media.validUntil <= now_ms:
+                    continue
+                if chosen is None or record.created_at > chosen.created_at:
+                    chosen = record
+            return chosen.media if chosen is not None else None

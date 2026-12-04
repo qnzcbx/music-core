@@ -105,6 +105,7 @@ pub struct Downloads {
     pub tools_dir: Option<PathBuf>,
     history: Option<Arc<Mutex<crate::download_history::History>>>,
     pub media_covers: crate::covers::Covers,
+    pub sessions: Option<crate::sessions::Sessions>,
 }
 fn key(identity: &Value) -> String {
     format!(
@@ -242,9 +243,26 @@ async fn clean_owned_parts(part: &Path, owns_part: bool, owns_output: bool) -> (
     )
 }
 
-async fn resolve(client: &reqwest::Client, r: &Recording) -> Result<String, String> {
+const AUTO_ACTIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTO_TIER_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn is_auto_recoverable(error: &str) -> bool {
+    matches!(
+        error,
+        "media_unavailable"
+            | "anonymous_media_unavailable"
+            | "upstream_failure"
+            | "upstream_timeout"
+            | "upstream_invalid_response"
+            | "untrusted_media"
+            | "source_verification_failed"
+            | "provider_context_rejected"
+    )
+}
+
+async fn kuwo_download_gate(client: &reqwest::Client, r: &Recording) -> Result<Value, String> {
     let id = r.identity["platformId"].as_str().ok_or("invalid_input")?;
-    // 重试及新任务都重新核对原平台录音的当前下载限制，不复用播放地址或旧权限快照。
+    // 重试、Auto 复用播放版本及新任务都重新核对原平台录音的当前下载限制，不将播放成功等同于下载授权。
     let metadata = common::bytes(
         client
             .get("https://www.kuwo.cn/search/searchMusicBykeyWord")
@@ -305,7 +323,20 @@ async fn resolve(client: &reqwest::Client, r: &Recording) -> Result<String, Stri
             return Err("upstream_invalid_response".into());
         }
     }
-    if r.quality == "auto" && !context_rejected {
+    Ok(gate)
+}
+
+async fn resolve_kuwo_quality(
+    client: &reqwest::Client,
+    r: &Recording,
+    quality: &str,
+) -> Result<String, String> {
+    let id = r.identity["platformId"].as_str().ok_or("invalid_input")?;
+    let gate = kuwo_download_gate(client, r).await?;
+    let context_rejected = gate["success"] == false
+        && gate.get("code").is_none()
+        && gate["message"] == "The request is illegal!";
+    if quality == "auto" && !context_rejected {
         let url = gate["data"]["url"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -322,7 +353,7 @@ async fn resolve(client: &reqwest::Client, r: &Recording) -> Result<String, Stri
         ("sig", "0"),
         (
             "format",
-            if r.quality == "lossless" {
+            if quality == "lossless" {
                 "flac"
             } else {
                 "mp3"
@@ -330,10 +361,10 @@ async fn resolve(client: &reqwest::Client, r: &Recording) -> Result<String, Stri
         ),
         ("rid", id),
     ];
-    if r.quality == "standard" {
+    if quality == "standard" {
         params.push(("br", "128k"));
     }
-    if r.quality == "high" {
+    if quality == "high" {
         params.push(("br", "320k"));
     }
     let bytes = common::bytes(
@@ -361,6 +392,7 @@ async fn resolve(client: &reqwest::Client, r: &Recording) -> Result<String, Stri
     common::validate_media("kuwo", url).map_err(|_| "untrusted_media")?;
     Ok(url.to_string())
 }
+
 fn validate_source_codec(expected_flac: bool, mode: &str, representation: &Value) -> Result<(), String> {
     if expected_flac && mode == "original" && representation["codec"] != "flac" {
         return Err("media_unavailable".into());
@@ -368,32 +400,122 @@ fn validate_source_codec(expected_flac: bool, mode: &str, representation: &Value
     Ok(())
 }
 
-async fn prefix(client: &reqwest::Client, r: &Recording) -> Result<Value, String> {
+async fn resolve_recording_quality(
+    client: &reqwest::Client,
+    config: &crate::fallback::Config,
+    r: &Recording,
+    quality: &str,
+) -> Result<crate::download_resolver::Resolved, String> {
     if r.identity["providerId"] != "kuwo" {
-        let resolved = crate::download_resolver::resolve(
+        return crate::download_resolver::resolve(
             client,
-            &crate::fallback::Config::from_env()?,
+            config,
             &r.identity,
-            &r.quality,
+            quality,
             &r.title,
             &r.artist,
         )
-        .await?;
-        let mut rep = resolved.representation;
-        rep["route"] = json!(resolved.route);
-        rep["providerQualityId"] = json!(r.quality);
-        return Ok(rep);
+        .await;
     }
-    let url = resolve(client, r).await?;
+    let url = resolve_kuwo_quality(client, r, quality).await?;
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("user-agent", "okhttp/3.10.0".parse().unwrap());
-    let mut rep =
-        crate::download_resolver::probe(client, &crate::provider::Media { url, headers }).await?;
-    if !crate::download_media::satisfies(&rep, &r.quality) {
+    let media = crate::provider::Media { url, headers };
+    let rep = crate::download_resolver::probe(client, &media).await?;
+    if !crate::download_media::satisfies(&rep, quality) {
         return Err("media_unavailable".into());
     }
+    Ok(crate::download_resolver::Resolved {
+        media,
+        representation: rep,
+        route: "native".into(),
+    })
+}
+
+async fn select_auto_with<T, A, AF, Q, QF>(
+    active: Option<A>,
+    mut tier_resolve: Q,
+) -> Result<T, String>
+where
+    A: FnOnce() -> AF,
+    AF: std::future::Future<Output = Result<T, String>>,
+    Q: FnMut(&'static str) -> QF,
+    QF: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = "media_unavailable".to_owned();
+    if let Some(try_active) = active {
+        match try_active().await {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) if !is_auto_recoverable(&error) => return Err(error),
+            Err(error) => last = error,
+        }
+    }
+    for tier in ["high", "standard"] {
+        match tier_resolve(tier).await {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) if !is_auto_recoverable(&error) => return Err(error),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+async fn resolve_recording(
+    client: &reqwest::Client,
+    sessions: Option<&crate::sessions::Sessions>,
+    r: &Recording,
+) -> Result<crate::download_resolver::Resolved, String> {
+    let config = crate::fallback::Config::from_env()?;
+    if r.quality != "auto" {
+        return resolve_recording_quality(client, &config, r, &r.quality).await;
+    }
+    let source = r.identity["providerId"].as_str().ok_or("invalid_input")?;
+    let active_entry = sessions.and_then(|s| s.active_for_identity(&r.identity));
+    let active = active_entry.map(|(media, route)| {
+        move || async move {
+            common::validate_media(source, &media.url)?;
+            if source == "kuwo" {
+                kuwo_download_gate(client, r).await?;
+            }
+            let rep = tokio::time::timeout(
+                AUTO_ACTIVE_PROBE_TIMEOUT,
+                crate::download_resolver::probe(client, &media),
+            )
+            .await
+            .map_err(|_| "upstream_timeout")??;
+            if !crate::download_media::satisfies(&rep, "auto") {
+                return Err("media_unavailable".into());
+            }
+            Ok(crate::download_resolver::Resolved {
+                media,
+                representation: rep,
+                route,
+            })
+        }
+    });
+    select_auto_with(active, |tier| {
+        let config_ref = &config;
+        async move {
+            tokio::time::timeout(
+                AUTO_TIER_TIMEOUT,
+                resolve_recording_quality(client, config_ref, r, tier),
+            )
+            .await
+            .map_err(|_| "upstream_timeout")?
+        }
+    })
+    .await
+}
+
+async fn prefix(
+    client: &reqwest::Client,
+    sessions: Option<&crate::sessions::Sessions>,
+    r: &Recording,
+) -> Result<Value, String> {
+    let resolved = resolve_recording(client, sessions, r).await?;
+    let mut rep = resolved.representation;
+    rep["route"] = json!(resolved.route);
     rep["providerQualityId"] = json!(r.quality);
-    rep["route"] = json!("native");
     Ok(rep)
 }
 
@@ -740,9 +862,12 @@ impl Downloads {
     pub async fn options(&self, client: &reqwest::Client, body: &Value) -> Value {
         let value = async {
             let r = self.recording(body)?;
-            tokio::time::timeout(Duration::from_secs(50), prefix(client, &r))
-                .await
-                .map_err(|_| "upstream_timeout".to_string())?
+            tokio::time::timeout(
+                Duration::from_secs(50),
+                prefix(client, self.sessions.as_ref(), &r),
+            )
+            .await
+            .map_err(|_| "upstream_timeout".to_string())?
         }
         .await;
         match value {
@@ -795,7 +920,7 @@ impl Downloads {
         let rep = tokio::select! {
             biased;
             _ = self.closing.cancelled() => return Err("download_shutting_down".into()),
-            result = tokio::time::timeout(Duration::from_secs(50), prefix(client, &recording)) =>
+            result = tokio::time::timeout(Duration::from_secs(50), prefix(client, self.sessions.as_ref(), &recording)) =>
                 result.map_err(|_| "upstream_timeout")??,
         };
         if let Some(duration) = rep["expectedDurationSeconds"].as_f64().filter(|n| *n > 0.0) {
@@ -1045,38 +1170,19 @@ impl Downloads {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
             result = async {
-                let (media, route) = if r.identity["providerId"] == "kuwo" {
-                    let url = tokio::time::timeout(Duration::from_secs(20), resolve(client, r))
-                        .await
-                        .map_err(|_| "upstream_timeout")??;
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert("user-agent", "okhttp/3.10.0".parse().unwrap());
-                    (
-                        crate::provider::Media { url, headers },
-                        "native".to_string(),
-                    )
-                } else {
-                    let resolved = tokio::time::timeout(
-                        Duration::from_secs(50),
-                        crate::download_resolver::resolve(
-                            client,
-                            &crate::fallback::Config::from_env()?,
-                            &r.identity,
-                            &r.quality,
-                            &r.title,
-                            &r.artist,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| "upstream_timeout")??;
-                    if let Some(duration) = resolved.representation["expectedDurationSeconds"]
-                        .as_f64()
-                        .filter(|n| *n > 0.0)
-                    {
-                        checked.duration = duration;
-                    }
-                    (resolved.media, resolved.route)
-                };
+                let resolved = tokio::time::timeout(
+                    Duration::from_secs(50),
+                    resolve_recording(client, self.sessions.as_ref(), r),
+                )
+                .await
+                .map_err(|_| "upstream_timeout")??;
+                if let Some(duration) = resolved.representation["expectedDurationSeconds"]
+                    .as_f64()
+                    .filter(|n| *n > 0.0)
+                {
+                    checked.duration = duration;
+                }
+                let (media, route) = (resolved.media, resolved.route);
                 self.update(id, json!({"route":route}));
                 let response = client
                     .get(media.url)
@@ -1487,6 +1593,79 @@ mod tests {
             drop(locked);
             manager.discard_failed_job("fixture").await.unwrap();
             assert!(!output.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_policy_prefers_active_then_high_then_standard_and_stops_on_denial() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. 当前播放版本可用时直接复用，不调用高品质/标准品质
+        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t1 = tiers.clone();
+        let chosen = select_auto_with(
+            Some(|| async { Ok::<_, String>("active_playback") }),
+            move |tier| {
+                t1.lock().unwrap().push(tier);
+                async { Ok("tier") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, "active_playback");
+        assert!(tiers.lock().unwrap().is_empty());
+
+        // 2. 无播放会话时优先尝试高品质，成功后不继续标准品质
+        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t2 = tiers.clone();
+        let chosen = select_auto_with::<&'static str, fn() -> std::future::Ready<Result<&'static str, String>>, _, _, _>(
+            None,
+            move |tier| {
+                t2.lock().unwrap().push(tier);
+                async move { Ok(tier) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, "high");
+        assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
+
+        // 3. 当前播放版本和高品质均技术性失败时依次回退至标准品质
+        let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t3 = tiers.clone();
+        let chosen = select_auto_with(
+            Some(|| async { Err::<&str, _>("upstream_timeout".into()) }),
+            move |tier| {
+                t3.lock().unwrap().push(tier);
+                async move {
+                    if tier == "high" {
+                        Err("media_unavailable".into())
+                    } else {
+                        Ok("standard")
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, "standard");
+        assert_eq!(*tiers.lock().unwrap(), vec!["high", "standard"]);
+
+        // 4. 明确权限拒绝或试听限制立即停止，不通过 Auto 降档规避
+        for stop_err in ["access_denied", "preview_only", "encrypted_media"] {
+            let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let t4 = tiers.clone();
+            let err = select_auto_with::<&'static str, fn() -> std::future::Ready<Result<&'static str, String>>, _, _, _>(
+                None,
+                move |tier| {
+                    t4.lock().unwrap().push(tier);
+                    async move { Err(stop_err.into()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, stop_err);
+            assert_eq!(*tiers.lock().unwrap(), vec!["high"]);
         }
     }
 
@@ -3038,7 +3217,7 @@ mod tests {
             artist: "Various Artists".into(),
             duration: 235.0,
         };
-        let rep = prefix(&client, &r).await.unwrap();
+        let rep = prefix(&client, None, &r).await.unwrap();
         assert_eq!(rep["codec"], "mp3");
         assert!(rep["bitrateBps"].as_u64().is_some_and(|rate| rate.abs_diff(128_000) <= 1_000));
 

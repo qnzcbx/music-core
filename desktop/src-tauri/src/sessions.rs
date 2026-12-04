@@ -9,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 pub struct Session {
     pub url: String,
     pub headers: reqwest::header::HeaderMap,
+    pub identity: Option<serde_json::Value>,
+    pub route: Option<String>,
+    pub created: Instant,
     pub expires: Instant,
     pub local: Option<(std::path::PathBuf, &'static str)>,
     pub cancel: CancellationToken,
@@ -29,18 +32,68 @@ impl Sessions {
         })
     }
     pub fn insert_media(&self, media: crate::provider::Media) -> String {
+        self.insert_entry(None, None, media)
+    }
+    pub fn insert_track_media(
+        &self,
+        identity: serde_json::Value,
+        route: String,
+        media: crate::provider::Media,
+    ) -> String {
+        self.insert_entry(Some(identity), Some(route), media)
+    }
+    fn insert_entry(
+        &self,
+        identity: Option<serde_json::Value>,
+        route: Option<String>,
+        media: crate::provider::Media,
+    ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let now = Instant::now();
         self.0.lock().unwrap().insert(
             id.clone(),
             Session {
                 url: media.url,
                 local: None,
                 headers: media.headers,
-                expires: Instant::now() + Duration::from_secs(120),
+                identity,
+                route,
+                created: now,
+                expires: now + Duration::from_secs(120),
                 cancel: CancellationToken::new(),
             },
         );
         id
+    }
+    /// 返回与目标曲目身份一致的最新活跃播放会话（仅限进程内内存，不持久化）。
+    pub fn active_for_identity(
+        &self,
+        identity: &serde_json::Value,
+    ) -> Option<(crate::provider::Media, String)> {
+        self.prune();
+        let sessions = self.0.lock().unwrap();
+        let now = Instant::now();
+        sessions
+            .values()
+            .filter(|session| {
+                session.local.is_none()
+                    && !session.cancel.is_cancelled()
+                    && session.expires > now
+                    && session.identity.as_ref() == Some(identity)
+            })
+            .max_by_key(|session| session.created)
+            .map(|session| {
+                (
+                    crate::provider::Media {
+                        url: session.url.clone(),
+                        headers: session.headers.clone(),
+                    },
+                    session
+                        .route
+                        .clone()
+                        .unwrap_or_else(|| "playback".to_owned()),
+                )
+            })
     }
     pub fn insert_local(&self, path: std::path::PathBuf, mime: &'static str) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -58,13 +111,17 @@ impl Sessions {
                 }
             }
         }
+        let now = Instant::now();
         sessions.insert(
             id.clone(),
             Session {
                 url: String::new(),
                 headers: Default::default(),
+                identity: None,
+                route: None,
+                created: now,
                 local: Some((path, mime)),
-                expires: Instant::now(),
+                expires: now,
                 cancel: CancellationToken::new(),
             },
         );
@@ -118,5 +175,35 @@ mod tests {
         assert!(active.cancel.is_cancelled());
         assert!(sessions.get(&id).is_none());
         assert!(!sessions.renew(&id));
+    }
+
+    #[test]
+    fn active_session_matches_exact_track_identity_and_ignores_closed() {
+        let sessions = Sessions::new();
+        let target = serde_json::json!({"providerId": "qq", "platformId": "000TumlX3KJAyl"});
+        let other = serde_json::json!({"providerId": "qq", "platformId": "0039MnYb0qxYhV"});
+        let other_id = sessions.insert_track_media(
+            other,
+            "vkeys".into(),
+            crate::provider::Media {
+                url: "https://isure6.stream.qqmusic.qq.com/other.m4a".into(),
+                headers: reqwest::header::HeaderMap::new(),
+            },
+        );
+        assert!(sessions.active_for_identity(&target).is_none());
+        let id = sessions.insert_track_media(
+            target.clone(),
+            "tang".into(),
+            crate::provider::Media {
+                url: "https://isure6.stream.qqmusic.qq.com/target.flac".into(),
+                headers: reqwest::header::HeaderMap::new(),
+            },
+        );
+        let (media, route) = sessions.active_for_identity(&target).unwrap();
+        assert_eq!(route, "tang");
+        assert!(media.url.ends_with("/target.flac"));
+        sessions.close(&id);
+        assert!(sessions.active_for_identity(&target).is_none());
+        sessions.close(&other_id);
     }
 }

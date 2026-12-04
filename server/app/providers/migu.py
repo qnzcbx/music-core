@@ -142,7 +142,8 @@ class MiguProvider:
         for field in ('rateFormats','newRateFormats','audioFormats'):
             if isinstance(raw.get(field),list):formats.extend(raw[field])
         chosen=next((f for tone in (('PQ','LQ','HQ') if quality is None else ('HQ',) if quality=='high' else ('PQ',)) for f in formats if isinstance(f,dict) and f.get('formatType')==tone and identifier(f.get('resourceType'))),None)
-        if chosen is None:raise CoreError(ErrorCode.CAPABILITY_UNSUPPORTED)
+        if chosen is None:
+            raise CoreError(ErrorCode.MEDIA_UNAVAILABLE if quality is not None else ErrorCode.CAPABILITY_UNSUPPORTED)
         data=await self.request_json(PLAYER_URL,{'contentId':identity.platformId,'copyrightId':copyright_id,
             'resourceType':str(chosen['resourceType']),'netType':'01','toneFlag':chosen['formatType'],
             'scene':'','lowerQualityContentId':identity.platformId},listen=True)

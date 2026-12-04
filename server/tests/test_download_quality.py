@@ -216,3 +216,157 @@ def test_standard_accepts_observed_lossy_aac_without_marking_it_lossless():
     aac = MediaRepresentation(codec='aac', lossless=False, sampleRateHz=44100, bitrateBps=191800)
     assert satisfies(aac, 'standard')
     assert not satisfies(aac, 'lossless')
+
+
+def test_qq_tang_accepts_base_title_on_matching_mid_and_rejects_conflicts():
+    from app.providers.qq_resolvers import tang
+
+    mid = '000TumlX3KJAyl'
+    url = 'https://isure6.stream.qqmusic.qq.com/fixture.flac'
+
+    def run_tang(payload, expected_title, expected_artist):
+        async def execute():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload))
+            ) as client:
+                return await tang.resolve(
+                    client, mid, expected_title=expected_title, expected_artist=expected_artist
+                )
+
+        return asyncio.run(execute())
+
+    ok = run_tang(
+        {'song_mid': mid, 'song_name': '想你的365天', 'singer_name': '李佳薇', 'song_play_url_sq': url},
+        '想你的365天 (Live|典藏)',
+        '李佳薇',
+    )
+    assert ok.response_mid == mid
+
+    for bad_name, bad_singer, expected_title in [
+        ('想你的365天 (DJ版)', '李佳薇', '想你的365天 (Live)'),
+        ('晴天 (Live)', '周杰伦', '晴天'),
+        ('想你的365天', '李玟', '想你的365天 (Live|典藏)'),
+    ]:
+        with pytest.raises(CoreError) as exc:
+            run_tang(
+                {'song_mid': mid, 'song_name': bad_name, 'singer_name': bad_singer, 'song_play_url_sq': url},
+                expected_title,
+                '李佳薇' if '李佳薇' in (bad_singer, '李佳薇') and expected_title.startswith('想') else '周杰伦',
+            )
+        assert exc.value.code == ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+
+def test_auto_quality_prefers_active_playback_then_high_then_standard(tmp_path, monkeypatch):
+    import app.core.media_probe as probe
+    from app.downloads import DownloadSettings
+
+    async def allow(*args):
+        pass
+
+    monkeypatch.setattr(probe, 'validate_target', allow)
+    raw_std = mp3(False)
+    raw_high = mp3(True)
+    raw_flac = flac() + b'\0' * 128
+
+    def media_stream(request):
+        raw = raw_flac if 'playing' in request.url.path else raw_high if 'high' in request.url.path else raw_std
+        end = min(int(request.headers.get('range', f'bytes=0-{len(raw)-1}').split('-')[1]), len(raw) - 1)
+        return httpx.Response(
+            206,
+            headers={'content-range': f'bytes 0-{end}/{len(raw)}', 'content-length': str(end + 1)},
+            stream=Stream(raw[: end + 1]),
+        )
+
+    app = create_app(
+        transport=httpx.MockTransport(media_stream),
+        target_check=allow,
+        download_settings=DownloadSettings(directory=tmp_path),
+    )
+    resolve_calls = []
+
+    with TestClient(app) as client:
+        # 1. 未播放目标曲目时：Auto 优先高品质（不主动选无损），高品质成功即止
+        async def resolve_high_ok(identity, options):
+            resolve_calls.append(options.providerQualityId)
+            return ResolvedMedia(
+                id='r-high',
+                identity=identity,
+                resolvedAt=1,
+                upstreamUrl='https://cdn.test/high.mp3',
+                representation=MediaRepresentation(),
+            )
+
+        app.state.qq = SimpleNamespace(resolve=resolve_high_ok)
+        target = {'providerId': 'qq', 'platformId': '000TumlX3KJAyl'}
+        # 另一首歌正在播放不应被误复用
+        other_stored = app.state.media_store.put(
+            ResolvedMedia(
+                id='other',
+                identity=TrackIdentity(providerId='qq', platformId='0039MnYb0qxYhV'),
+                resolvedAt=1,
+                upstreamUrl='https://cdn.test/playing.flac',
+                representation=MediaRepresentation(),
+            )
+        )
+        app.state.playback_leases.create(other_stored.id)
+
+        opt = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+        assert opt['availability'] == 'available'
+        assert opt['representation']['codec'] == 'mp3'
+        assert opt['representation']['bitrateBps'] == 320000
+        assert resolve_calls == ['high']
+
+        # 2. 目标曲目正在播放且符合下载条件时：Auto 优先复用当前播放版本
+        resolve_calls.clear()
+        playing_stored = app.state.media_store.put(
+            ResolvedMedia(
+                id='playing',
+                identity=TrackIdentity(**target),
+                resolvedAt=1,
+                upstreamUrl='https://cdn.test/playing.flac',
+                representation=MediaRepresentation(),
+            )
+        )
+        lease_key = app.state.playback_leases.create(playing_stored.id)
+        opt_playing = client.post('/api/downloads/options', json={'identity': target, 'quality': 'auto'}).json()
+        assert opt_playing['availability'] == 'available'
+        assert opt_playing['representation']['codec'] == 'flac'
+        assert opt_playing['representation']['lossless'] is True
+        assert resolve_calls == []
+        app.state.playback_leases.close(lease_key)
+
+        # 3. 高品质技术性不可用时，Auto 正常降档至标准品质
+        resolve_calls.clear()
+
+        async def resolve_high_fails(identity, options):
+            resolve_calls.append(options.providerQualityId)
+            if options.providerQualityId == 'high':
+                raise CoreError(ErrorCode.MEDIA_UNAVAILABLE)
+            return ResolvedMedia(
+                id='r-std',
+                identity=identity,
+                resolvedAt=1,
+                upstreamUrl='https://cdn.test/std.mp3',
+                representation=MediaRepresentation(),
+            )
+
+        app.state.qq = SimpleNamespace(resolve=resolve_high_fails)
+        target2 = {'providerId': 'qq', 'platformId': '004CtIkc1xwVuc'}
+        opt_std = client.post('/api/downloads/options', json={'identity': target2, 'quality': 'auto'}).json()
+        assert opt_std['availability'] == 'available'
+        assert opt_std['representation']['bitrateBps'] == 128000
+        assert resolve_calls == ['high', 'standard']
+
+        # 4. 明确权限拒绝必须立即终止，不通过 Auto 降档规避
+        resolve_calls.clear()
+
+        async def resolve_denied(identity, options):
+            resolve_calls.append(options.providerQualityId)
+            raise CoreError(ErrorCode.ACCESS_DENIED)
+
+        app.state.qq = SimpleNamespace(resolve=resolve_denied)
+        target3 = {'providerId': 'qq', 'platformId': '002xCSr70uHaT0'}
+        opt_denied = client.post('/api/downloads/options', json={'identity': target3, 'quality': 'auto'}).json()
+        assert opt_denied['availability'] == 'unavailable'
+        assert opt_denied['errorCode'] == 'access_denied'
+        assert resolve_calls == ['high']

@@ -129,7 +129,7 @@ fn main() {
                 .map(std::path::PathBuf::from),
             );
             app.manage(Desktop {
-                sessions,
+                sessions: sessions.clone(),
                 delete_plans: Default::default(),
                 protected_paths,
                 client,
@@ -143,6 +143,7 @@ fn main() {
                         app.path().audio_dir()?.join("拾音"),
                     );
                     downloads.media_covers = covers.clone();
+                    downloads.sessions = Some(sessions.clone());
                     downloads.tools_dir = Some(app.path().resource_dir()?.join("tools"));
                     downloads
                 },
