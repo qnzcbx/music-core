@@ -82,3 +82,38 @@ def test_cancel_and_timeout():
             with pytest.raises(asyncio.CancelledError):await task
             assert closed==[True]
     asyncio.run(execute())
+
+
+@pytest.mark.parametrize('sid,title', [
+    ('2726883044', '想你的365天 (live)'),
+    ('2726889201', '想你的365天 (live │ 典藏)'),
+])
+def test_live_track_confirmed_by_jfjt_and_detail(monkeypatch, sid, title):
+    monkeypatch.setenv('MUSIC_CORE_NETEASE_RESOLVER_ORDER', 'native,gdstudio-preview,jfjt')
+    async def trusted(*args): pass
+    monkeypatch.setattr(media_probe, 'validate_target', trusted)
+
+    def upstream(r):
+        if r.url.path.endswith('/player/url'):
+            return httpx.Response(200, json={'code': 200, 'data': [{'id': int(sid), 'code': -110, 'url': None}]})
+        if r.url.host == 'music-api.gdstudio.xyz':
+            return httpx.Response(503)
+        if r.url.host == 'dm.jfjt.cc':
+            return httpx.Response(200, json={
+                'success': True,
+                'data': {'id': sid, 'name': title, 'ar_name': '李佳薇', 'url': URL},
+            })
+        if r.url.path.endswith('/song/detail'):
+            return httpx.Response(200, json={
+                'code': 200,
+                'songs': [{'id': int(sid), 'name': title, 'ar': [{'name': '李佳薇'}]}],
+            })
+        return httpx.Response(206, headers={'content-type': 'audio/mpeg', 'content-range': 'bytes 0-7/8'}, stream=httpx.ByteStream(b'ID3audio'))
+
+    app = create_app(transport=httpx.MockTransport(upstream), target_check=trusted)
+    with TestClient(app) as c:
+        response = c.post('/api/playback/open', json={'identity': {'providerId': 'netease', 'platformId': sid}})
+        assert response.status_code == 200
+        assert app.state.netease.last_resolution['resolver'] == 'jfjt'
+        assert app.state.netease.last_resolution['identity'] == 'response_id_matched'
+        c.post(response.json()['streamUrl'].replace('/stream', '/close'))

@@ -293,25 +293,11 @@ fn parse(
     let evidence = if is_xunhuisi {
         xunhuisi_evidence(payload, id, allow_request_bound)?
     } else if response_identity_matches(source, route, payload, id)? {
+        // ID 已精确匹配时不按标题版本词拦截，避免误拒目标本身即为 Live/翻唱/伴奏的曲目。
         IdentityEvidence::Confirmed
     } else {
         return Err("source_verification_failed".into());
     };
-    let title = payload
-        .get("song_name")
-        .or(payload.get("title"))
-        .or(payload.get("name"));
-    if let Some(title) = title
-        .and_then(Value::as_str)
-        .filter(|_| source != "qq")
-    {
-        if ["伴奏", "伴唱", "翻唱", "live", "现场"]
-            .iter()
-            .any(|word| title.to_lowercase().contains(word))
-        {
-            return Err("source_verification_failed".into());
-        }
-    }
     let url = match route {
         "tang" => [
             "song_play_url_sq",
@@ -330,6 +316,51 @@ fn parse(
     .ok_or("media_unavailable")?;
     common::validate_media(source, url)?;
     Ok((url.into(), evidence))
+}
+
+fn verify_netease_jfjt_metadata(payload: &Value, detail: &Value, id: &str) -> Result<(), String> {
+    if detail["code"].as_i64() != Some(200) {
+        return Err("upstream_invalid_response".into());
+    }
+    let songs = detail["songs"]
+        .as_array()
+        .filter(|songs| songs.len() == 1)
+        .ok_or("upstream_invalid_response")?;
+    let song = &songs[0];
+    if common::id(&song["id"]).as_deref() != Some(id) {
+        return Err("source_verification_failed".into());
+    }
+    let expected_title = song["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("upstream_invalid_response")?;
+    let actual_title = payload["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("source_verification_failed")?;
+    if actual_title != expected_title {
+        return Err("source_verification_failed".into());
+    }
+    let artists = song["ar"].as_array().ok_or("upstream_invalid_response")?;
+    let expected_artists: HashSet<String> = artists
+        .iter()
+        .filter_map(|artist| artist["name"].as_str())
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let actual_artists: HashSet<String> = payload["ar_name"]
+        .as_str()
+        .unwrap_or("")
+        .split(['/', ',', '、', '，'])
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if actual_artists.is_empty() || !actual_artists.is_subset(&expected_artists) {
+        return Err("source_verification_failed".into());
+    }
+    Ok(())
 }
 
 async fn backup(
@@ -374,6 +405,17 @@ async fn backup(
         common::json(request).await?
     };
     let (url, evidence) = parse(source, route, id, &data, allow_request_bound)?;
+    if source == "netease" && route == "jfjt" {
+        // 与 Python 端一致：核对官方曲目详情中的 ID、完整标题及歌手集合，拒绝错版或错歌手。
+        let detail = common::json(
+            client
+                .post("https://music.163.com/api/v3/song/detail")
+                .header("Referer", "https://music.163.com/")
+                .form(&[("c", format!(r#"[{{"id":{id},"v":0}}]"#))]),
+        )
+        .await?;
+        verify_netease_jfjt_metadata(&data["data"], &detail, id)?;
+    }
     probe(client, &url).await?;
     Ok((
         Media {
@@ -716,6 +758,112 @@ mod tests {
             assert!(parse("qq", "tang", id, &data).is_ok());
             let data = json!({"mid":id,"title":title,"music_url":url});
             assert!(parse("qq", "xunhuisi", id, &data).is_ok());
+        }
+    }
+
+    #[test]
+    fn netease_confirmed_id_accepts_live_and_versioned_titles() {
+        let url = "https://m801.music.126.net/fixture.mp3";
+        for (id, title) in [
+            ("2726883044", "想你的365天 (live)"),
+            ("2726889201", "想你的365天 (live │ 典藏)"),
+            ("167691", "测试曲（现场翻唱）"),
+        ] {
+            let ok = json!({"success":true,"data":{"id":id,"name":title,"ar_name":"李佳薇","url":url}});
+            let (parsed_url, evidence) = super::parse("netease", "jfjt", id, &ok, false).unwrap();
+            assert_eq!(parsed_url, url);
+            assert_eq!(evidence, IdentityEvidence::Confirmed);
+        }
+        // ID 缺失、不匹配或含试听/权限拒绝时仍严格拦截
+        assert_eq!(
+            parse("netease", "jfjt", "2726883044", &json!({"success":true,"data":{"name":"想你的365天 (live)","url":url}}))
+                .unwrap_err(),
+            "source_verification_failed"
+        );
+        assert_eq!(
+            parse("netease", "jfjt", "2726883044", &json!({"success":true,"data":{"id":"106368","name":"想你的365天","url":url}}))
+                .unwrap_err(),
+            "source_verification_failed"
+        );
+        assert_eq!(
+            parse("netease", "jfjt", "2726883044", &json!({"success":true,"data":{"id":"2726883044","name":"想你的365天 (live)","url":url,"freeTrialInfo":{"start":0,"end":30}}}))
+                .unwrap_err(),
+            "access_denied"
+        );
+
+        // 官方曲目详情交叉核验：匹配 Live 原曲通过，标题/版本/歌手/ID 冲突均拒绝
+        let detail = json!({"code":200,"songs":[{"id":2726883044u64,"name":"想你的365天 (live)","ar":[{"name":"李佳薇"}]}]});
+        assert!(verify_netease_jfjt_metadata(
+            &json!({"id":"2726883044","name":"想你的365天 (live)","ar_name":"李佳薇"}),
+            &detail,
+            "2726883044"
+        )
+        .is_ok());
+        for bad in [
+            json!({"id":"2726883044","name":"想你的365天","ar_name":"李佳薇"}),
+            json!({"id":"2726883044","name":"想你的365天 (live │ 典藏)","ar_name":"李佳薇"}),
+            json!({"id":"2726883044","name":"想你的365天 (live)","ar_name":"李玟"}),
+            json!({"id":"2726883044","name":"想你的365天 (live)","ar_name":""}),
+        ] {
+            assert_eq!(
+                verify_netease_jfjt_metadata(&bad, &detail, "2726883044").unwrap_err(),
+                "source_verification_failed",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            verify_netease_jfjt_metadata(
+                &json!({"id":"2726883044","name":"想你的365天 (live)","ar_name":"李佳薇"}),
+                &json!({"code":200,"songs":[{"id":106368u64,"name":"想你的365天 (live)","ar":[{"name":"李佳薇"}]}]}),
+                "2726883044"
+            )
+            .unwrap_err(),
+            "source_verification_failed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "真实网络验收：网易云 Live 与对照曲目桌面回环播放"]
+    async fn netease_live_track_playback_regression() {
+        let client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap();
+        let config = Config::default();
+        let sessions = crate::sessions::Sessions::new();
+        let port = crate::transport::start(crate::transport::Transport {
+            sessions: sessions.clone(),
+            client: client.clone(),
+        })
+        .await
+        .unwrap();
+        for (label, id) in [
+            ("李佳薇-想你的365天(live)", "2726883044"),
+            ("李佳薇-想你的365天(live│典藏)", "2726889201"),
+            ("李玟-想你的365天(native对照)", "106368"),
+        ] {
+            let (media, route, evidence) = resolve(
+                &client,
+                &config,
+                &json!({"providerId": "netease", "platformId": id}),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label} ({id}): {err}"));
+            let sid = sessions.insert_media(media);
+            for range in ["bytes=0-1023", "bytes=300000-301023"] {
+                let response = client
+                    .get(format!("http://127.0.0.1:{port}/api/playback/{sid}/stream"))
+                    .header("Range", range)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 206, "{label} route={route} {range}");
+                assert_eq!(response.bytes().await.unwrap().len(), 1024);
+            }
+            sessions.close(&sid);
+            println!("{label} ({id}): route={route} evidence={evidence:?} 2x206 OK");
         }
     }
 

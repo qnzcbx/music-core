@@ -57,6 +57,7 @@ ERRORS = {
     ErrorCode.TRACK_NOT_FOUND: (404, '未找到原平台歌曲', False),
     ErrorCode.MEDIA_UNAVAILABLE: (409, '当前媒体暂不可用', True),
     ErrorCode.UPSTREAM_FAILURE: (502, '上游请求失败，请稍后重试', True),
+    ErrorCode.UPSTREAM_RATE_LIMITED: (429, '上游请求过于频繁，请稍后再试', True),
     ErrorCode.MEDIA_EXPIRED: (410, '媒体能力已过期，请重新解析', True),
     ErrorCode.INTERNAL_ERROR: (500, '内部服务异常', False),
     ErrorCode.UPSTREAM_TIMEOUT: (504, '上游请求超时', True),
@@ -192,7 +193,7 @@ def create_app(config_path=None, *, transport=None, target_check=validate_target
         return provider_info(policy)
 
     @api.post('/api/search',response_model=SearchPage,responses={
-        status:{'model':ErrorResponse} for status in (400,403,404,501,502,504)})
+        status:{'model':ErrorResponse} for status in (400,403,404,429,501,502,504)})
     async def search(body: SearchRequest):
         if body.providerId not in policy.sourceOrder:
             raise CoreError(ErrorCode.UNSUPPORTED_PROVIDER)

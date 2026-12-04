@@ -8,6 +8,7 @@ class ErrorCode(str, Enum):
     TRACK_NOT_FOUND = 'track_not_found'
     MEDIA_UNAVAILABLE = 'media_unavailable'
     UPSTREAM_FAILURE = 'upstream_failure'
+    UPSTREAM_RATE_LIMITED = 'upstream_rate_limited'
     MEDIA_EXPIRED = 'media_expired'
     INTERNAL_ERROR = 'internal_error'
     UPSTREAM_TIMEOUT = 'upstream_timeout'
