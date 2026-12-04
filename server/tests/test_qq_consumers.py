@@ -7,12 +7,14 @@ from app.main import create_app
 from app.downloads import DownloadSettings
 from app.models import ResolvedMedia,MediaRepresentation
 from app.core.errors import CoreError,ErrorCode
+import app.core.media_probe as probe
 
 @pytest.mark.parametrize('hit',['official','vkeys','xunhuisi','denied'])
 def test_direct_download_and_playback_order(tmp_path,monkeypatch,hit):
     monkeypatch.setenv('MUSIC_CORE_QQ_RESOLVER_ORDER','official,vkeys,tang,xunhuisi')
     async def allow(*args):pass
-    body=b'ID3'+b'x'*100
+    monkeypatch.setattr(probe,'validate_target',allow)
+    body=(bytes.fromhex('fffbe000')+b'\0'*1040)*5
     app=create_app(target_check=allow,download_settings=DownloadSettings(directory=tmp_path),
         transport=httpx.MockTransport(lambda r:httpx.Response(200,headers={'content-length':str(len(body))},stream=httpx.ByteStream(body))))
     calls=[]
