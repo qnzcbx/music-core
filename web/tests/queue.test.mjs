@@ -103,7 +103,28 @@ test('播放全部不污染手动待播标志，后续插入下一首与展示�
  f.close();
 });
 
-test('重复条目独立移除与历史导航，V3 持久化同时兼容旧快照与新重复条目', async () => {
+test('先指定下一首再播放全部，按手动优先级播放后继续批量顺序', async () => {
+  const f = fixture(), q = f.queue;
+  try {
+    await q.select(song('1'));
+    q.add(song('4'));
+    const normalD = q.key(song('4'));
+    q.playNext(song('2'));
+    q.playNext(song('4'));
+    const [pendingD, pendingB] = q.navigation.upNextKeys;
+
+    await q.playAll([song('3'), song('4'), song('5')]);
+    for (let i = 0; i < 4; i++) await q.advance(true);
+    assert.deepEqual(f.calls, ['1', '3', '4', '2', '4', '5']);
+    assert.deepEqual(q.entries.value.map(entry => entry.key), [
+      q.key(song('3')), pendingD, pendingB, normalD, q.key(song('5')), q.key(song('1')),
+    ]);
+  } finally {
+    f.close();
+  }
+});
+
+test('重复条目独立移除并通过 V4 保留手动待播', async () => {
  let raw=null;
  const storage={getItem:()=>raw,setItem:(_key,value)=>{raw=value;}};
  const f=fixture(storage), q=f.queue;
@@ -128,23 +149,18 @@ test('重复条目独立移除与历史导航，V3 持久化同时兼容旧快�
  assert.deepEqual(restored.queue.navigation.upNextKeys,[dupKey2]);
  assert.equal(restored.queue.current.value,firstKey);
  restored.close();
+});
 
- // 旧 V3 快照（条目不含 key 字段）平滑兼容，不清空原有队列
- raw=JSON.stringify({
-   schemaVersion:3,
-   queue:[
-     {track:{providerId:'kuwo',platformId:'10'},metadata:{title:'旧曲1',artist:'甲',album:'',durationSeconds:120,cover:null}},
-     {track:{providerId:'kuwo',platformId:'20'},metadata:{title:'旧曲2',artist:'乙',album:'',durationSeconds:180,cover:null}},
-   ],
-   currentQueueKey:JSON.stringify(['kuwo','10']),
-   navigation:{mode:'order',bag:[],history:[JSON.stringify(['kuwo','10'])],historyIndex:0,upNextKeys:[JSON.stringify(['kuwo','20'])]},
-   position:15,
- });
- const legacy=fixture(storage);
- assert.deepEqual(legacy.queue.entries.value.map(e=>e.track.platformId),['10','20']);
- assert.equal(legacy.queue.current.value,JSON.stringify(['kuwo','10']));
- assert.deepEqual(legacy.queue.navigation.upNextKeys,[JSON.stringify(['kuwo','20'])]);
- legacy.close();
+test('V4 不为缺少条目 ID 的在线和本地记录补建 ID', () => {
+  const restored = decodePlayer(JSON.stringify({
+    schemaVersion: 4,
+    queue: [
+      { track: song('1').identity },
+      { kind: 'local', fileId: 'a'.repeat(64) },
+    ],
+  }));
+  assert.equal(restored.kind, 'valid');
+  assert.deepEqual(restored.value.queue, []);
 });
 
 test('空队列下一首自动播放覆盖桌面本地歌曲、暂停加载不打断与清空队列防复活', async () => {
@@ -250,9 +266,9 @@ test('稳定本地文件 ID、混合队列、模式和进度恢复但不打开�
  f.close();restored.close();empty.close();
 });
 
-test('V3 快照非法进度归零，身份与元数据显式投影',()=>{
+test('V4 快照非法进度归零，身份与元数据显式投影',()=>{
  for(const position of ['60',null,-1,-10,86401]){
-   const value=decodePlayer(JSON.stringify({schemaVersion:3,position}));
+   const value=decodePlayer(JSON.stringify({schemaVersion:4,position}));
    assert.equal(value.kind,'valid');
    assert.equal(value.value.position,0);
    assert.equal('settings' in value.value, false);
@@ -322,7 +338,7 @@ test('online queue discards expired desktop relay URLs but preserves the track a
  f.close();
 });
 
-test('仅 V3 恢复现有队列、优先待播顺序和当前位置', async () => {
+test('仅 V4 恢复现有队列、优先待播顺序和当前位置', async () => {
   let raw = null;
   const storage = { getItem: () => raw, setItem: (_key, value) => { raw = value; } };
   const current = fixture(storage);
@@ -336,11 +352,11 @@ test('仅 V3 恢复现有队列、优先待播顺序和当前位置', async () =
   const snapshot = JSON.parse(raw);
   current.close();
 
-  for (const schemaVersion of [1, 2, 999, 3]) {
+  for (const schemaVersion of [1, 2, 3, 999, 4]) {
     raw = JSON.stringify({ ...snapshot, schemaVersion });
     const restored = fixture(storage);
     assert.deepEqual(restored.calls, []);
-    if (schemaVersion === 3) {
+    if (schemaVersion === 4) {
       assert.deepEqual(restored.queue.entries.value.map(entry => entry.track.platformId), ['1', '3', '2']);
       assert.deepEqual(restored.queue.navigation.upNextKeys, [queue.key(song('3'))]);
       assert.equal(restored.queue.current.value, queue.key(song('1')));
@@ -362,7 +378,7 @@ test('来源和队列解码使用共享身份样本，展示字段无权替换�
     const candidate = { identity, source: 'kuwo', platformId: '001', mid: '123' };
     if (valid) assert.deepEqual(trackIdentity(candidate), identity);
     else assert.throws(() => trackIdentity(candidate));
-    const restored = decodePlayer(JSON.stringify({ schemaVersion: 3, queue: [{ track: identity }] }));
+    const restored = decodePlayer(JSON.stringify({ schemaVersion: 4, queue: [{ key: 'q:track', track: identity }] }));
     assert.equal(restored.kind, 'valid');
     assert.equal(restored.value.queue.length, Number(valid));
   }

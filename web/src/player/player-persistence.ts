@@ -2,7 +2,7 @@ import type { PlayableQueueEntry } from '../types/music';
 import type { PlaybackMode } from './queue-navigation.ts';
 import { isTrackIdentity, queueKey } from '../utils/player-queue.ts';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 export const MAX_QUEUE = 200;
 const MAX_HISTORY = 1000,
   MAX_STORAGE_LENGTH = 1_000_000;
@@ -37,7 +37,7 @@ function cover(value: unknown, online = false): string | null {
   }
 }
 interface PersistedPlayer {
-  schemaVersion: 3;
+  schemaVersion: typeof SCHEMA_VERSION;
   queue: PlayableQueueEntry[];
   currentQueueKey: string | null;
   navigation: {
@@ -55,12 +55,12 @@ interface PersistentPlayerState {
   position?: number;
   navigation: PersistedPlayer['navigation'];
 }
-function entryKey(value: unknown, fallback: string): string {
-  if (typeof value !== 'string') return fallback;
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  if (!cleaned || cleaned.length > 128) return fallback;
-  if (/https?:\/\/|\/api\/|token|cookie|auth|signature|secret/i.test(cleaned)) return fallback;
-  return cleaned;
+function validEntryKey(value: unknown, stableKey: string): value is string {
+  return (
+    typeof value === 'string' &&
+    (value === stableKey ||
+      (/^q:[a-z0-9-]{1,126}$/.test(value) && !/token|cookie|auth|signature|secret/i.test(value)))
+  );
 }
 
 function normalize(input: ObjectValue): PersistedPlayer {
@@ -70,12 +70,10 @@ function normalize(input: ObjectValue): PersistedPlayer {
     const row = object(value),
       track = object(row.track),
       meta = object(row.metadata);
+    const key = row.key;
     if (row.kind === 'local') {
       if (typeof row.fileId !== 'string' || !/^[a-f0-9]{64}$/.test(row.fileId)) continue;
-      // 兼容旧 V3 快照（无独立 key 时退回稳定文件键），新快照保留独立 QueueEntryId 以支持重复待播条目。
-      const fallbackKey = JSON.stringify(['local', row.fileId]);
-      const key = entryKey(row.key, fallbackKey);
-      if (seen.has(key)) continue;
+      if (!validEntryKey(key, JSON.stringify(['local', row.fileId])) || seen.has(key)) continue;
       seen.add(key);
       queue.push({
         key,
@@ -99,9 +97,7 @@ function normalize(input: ObjectValue): PersistedPlayer {
     }
     if (!isTrackIdentity(track)) continue;
     const identity = { providerId: track.providerId, platformId: track.platformId };
-    const fallbackKey = queueKey(identity);
-    const key = entryKey(row.key, fallbackKey);
-    if (seen.has(key)) continue;
+    if (!validEntryKey(key, queueKey(identity)) || seen.has(key)) continue;
     seen.add(key);
     queue.push({
       key,

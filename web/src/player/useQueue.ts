@@ -150,10 +150,14 @@ export function useQueue(
     return true;
   }
   async function playAll(songs: readonly PlayableSong[]) {
+    const pendingKeys = new Set(navigation.upNextKeys);
     const existingBySong = new Map<string, PlayableQueueEntry>();
     for (const entry of entries.value) {
       const stable = entrySongKey(entry);
-      if (!existingBySong.has(stable)) existingBySong.set(stable, entry);
+      const held = existingBySong.get(stable);
+      if (!held || (pendingKeys.has(held.key) && !pendingKeys.has(entry.key))) {
+        existingBySong.set(stable, entry);
+      }
     }
     const batch = new Map<string, PlayableQueueEntry>();
     const skippedKeys = new Set<string>();
@@ -186,13 +190,25 @@ export function useQueue(
     const first = batchEntries[0];
     if (!first) return { skipped };
     const batchKeySet = new Set(batchEntries.map((item) => item.key));
-    const preserved = entries.value.filter((item) => !batchKeySet.has(item.key));
+    const byKey = new Map(entries.value.map((entry) => [entry.key, entry]));
+    const pending = navigation.upNextKeys.flatMap((key) => {
+      const entry = byKey.get(key);
+      return entry && key !== first.key ? [entry] : [];
+    });
+    const preserved = entries.value.filter(
+      (entry) => !batchKeySet.has(entry.key) && !pendingKeys.has(entry.key),
+    );
     let opening: Promise<void>;
     persistence.pause();
     try {
-      // 播放全部按批量相对顺序置于队列前段，不污染手动下一首 upNextKeys 标志。
-      entries.value = [...batchEntries, ...preserved];
-      navigation.upNextKeys = navigation.upNextKeys.filter((key) => !batchKeySet.has(key));
+      // 把手动待播放在首曲之后，依次播完后从批量队列继续。
+      entries.value = [
+        first,
+        ...pending,
+        ...batchEntries.slice(1).filter((entry) => !pendingKeys.has(entry.key)),
+        ...preserved,
+      ];
+      navigation.upNextKeys = pending.map((entry) => entry.key);
       sync();
       opening = choose(first);
     } finally {
