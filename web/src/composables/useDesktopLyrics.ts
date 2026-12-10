@@ -1,8 +1,8 @@
 import { computed, onScopeDispose, readonly, ref, watch } from 'vue';
 import { isLocalSong } from '../types/music';
 import { dispatchDesktopPlayback, lyricChannel, lyricSnapshot, type DesktopPlayback, type Update } from '../player/desktop-lyrics';
-import { bridge, readDesktopPlatform } from '../platform/desktop';
-import { desktopCapabilities, listenDesktop } from '../platform/window';
+import { bridge, readNativePlatform } from '../platform/native';
+import { nativeCapabilities, listenNative } from '../platform/window';
 import type { usePlayer } from '../player/usePlayer';
 import type { useLyrics } from './useLyrics';
 
@@ -14,7 +14,7 @@ export const desktopLyrics = {
   pending: readonly(pending),
   error: readonly(error),
   async toggle() {
-    if (!bridge || !desktopCapabilities.value?.desktopLyrics || pending.value) return;
+    if (!bridge || !nativeCapabilities.value?.desktopLyrics || pending.value) return;
     pending.value = true;
     error.value = '';
     try {
@@ -65,14 +65,14 @@ export function publishDesktopLyrics(
     }
   };
   watch([data, playback], () => { if (open.value) send(); });
-  void listenDesktop<boolean>('desktop-lyrics-visible', (visible) => {
+  void listenNative<boolean>('desktop-lyrics-visible', (visible) => {
     visibilityRevision++;
     open.value = visible;
     if (visible) send();
   }).then(async (registered) => {
     if (!registered || disposed) return;
     const revision = visibilityRevision;
-    const state = await readDesktopPlatform();
+    const state = await readNativePlatform();
     if (!state || disposed || revision !== visibilityRevision) return;
     open.value = state.lyricsVisible;
     if (open.value) send();

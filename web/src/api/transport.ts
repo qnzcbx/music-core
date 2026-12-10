@@ -1,4 +1,4 @@
-import { bridge } from '../platform/desktop.ts';
+import { bridge } from '../platform/native.ts';
 import { ApiError } from './error.ts';
 import type { DownloadQuality, OutputMode, ProviderId, TrackIdentity } from '../types/core';
 
@@ -17,7 +17,7 @@ type DownloadInput = {
   cover?: string | null;
 };
 
-type DesktopPayloads = {
+type NativePayloads = {
   providersList: null;
   searchPage: { providerId: ProviderId; query: string; limit: number; cursor: string | null };
   lyricsGet: TrackIdentity;
@@ -53,10 +53,10 @@ type DesktopPayloads = {
 };
 
 type CoreRequest = {
-  [Op in keyof DesktopPayloads]: DesktopPayloads[Op] extends null
+  [Op in keyof NativePayloads]: NativePayloads[Op] extends null
     ? { op: Op }
-    : { op: Op; payload: DesktopPayloads[Op] };
-}[keyof DesktopPayloads];
+    : { op: Op; payload: NativePayloads[Op] };
+}[keyof NativePayloads];
 
 type RequestOptions =
   | { signal?: AbortSignal; timeoutMs?: number; mutation?: false }
@@ -65,7 +65,7 @@ type RequestOptions =
 export async function invokeCore<T>(request: CoreRequest, options: RequestOptions = {}): Promise<T> {
   const { signal, timeoutMs, mutation } = options;
   signal?.throwIfAborted();
-  if (!bridge) throw new ApiError(503, '桌面宿主不可用', 'desktop_unavailable');
+  if (!bridge) throw new ApiError(503, '原生宿主不可用', 'desktop_unavailable');
 
   // 只有纯查询可以取消等待。宿主已执行的工作仍会完成。
   const stopped = new AbortController();
@@ -91,7 +91,7 @@ export async function invokeCore<T>(request: CoreRequest, options: RequestOption
       throw new ApiError(fault.status, fault.message, fault.code, fault.retryable);
     }
     if (mutation) throw new ApiError(503, '操作结果未确认，请刷新后检查。', 'outcome_unknown');
-    throw new ApiError(503, '桌面请求失败，请重试', 'desktop_unavailable', true);
+    throw new ApiError(503, '原生请求失败，请重试', 'desktop_unavailable', true);
   } finally {
     signal?.removeEventListener('abort', abort);
     clearTimeout(timeout);

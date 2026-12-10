@@ -23,7 +23,7 @@ import PlayNextButton from '../player/PlayNextButton.vue';
 import { librarySong } from '../../utils/library-songs';
 import { ApiError } from '../../api/http';
 import { invokeCore } from '../../api/transport';
-import { desktopCapabilities } from '../../platform/window';
+import { nativeCapabilities } from '../../platform/window';
 import { useCoreClient } from '../../composables/useCoreClient';
 import { formatDownloadBytes } from '../../utils/download-display';
 
@@ -109,7 +109,7 @@ async function confirmRemoval(song: DesktopSong) {
   cancelConfirmation();
   const revision = confirmation;
   removal.value = song;
-  deleteFile.value = desktopCapabilities.value?.recycle === true;
+  deleteFile.value = nativeCapabilities.value?.recycle === true;
   removeError.value = '';
   if (!deleteFile.value) return;
   preparing.value = true;
@@ -390,7 +390,7 @@ async function remove() {
             <input
               v-model="deleteFile"
               type="checkbox"
-              :disabled="removing || !desktopCapabilities?.recycle"
+              :disabled="removing || !nativeCapabilities?.recycle"
             />
             同时删除本地文件
           </label>

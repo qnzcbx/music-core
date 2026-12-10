@@ -10,7 +10,7 @@ test('续租失效、查询取消及迟到结果经显式桌面命令处理', as
   const identity = { providerId: 'kuwo', platformId: '123' };
   globalThis.window = { __TAURI__: { core: { invoke: async (command, args) => {
     calls.push([command, args?.request]);
-    if (command === 'desktop_platform') return { mediaPort };
+    if (command === 'native_platform') return { mediaPort };
     if (args.request.op === 'playbackOpen') {
       return {
         playbackId, identity, expiresInSeconds: 120,

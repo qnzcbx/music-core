@@ -1,9 +1,9 @@
 import { createApp } from 'vue';
-import { desktopPlatform, isDesktop } from './platform/desktop';
+import { nativePlatform, isNativeHost, isDesktop } from './platform/native';
 
+const platform = isNativeHost ? await nativePlatform().catch(console.error) : null;
 const params = new URLSearchParams(location.search);
 if (params.has('desktop-lyrics') && isDesktop) {
-  const platform = await desktopPlatform().catch(() => null);
   const lyricsWindow = params.has('settings') ? 'desktop-lyrics-settings' : 'desktop-lyrics';
   if (platform?.window === lyricsWindow && platform.desktopLyrics) {
     const { default: DesktopLyrics } = await import('./components/DesktopLyrics.vue');

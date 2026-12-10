@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Tauri 注入的页面与 IPC，以及仅在本机监听的媒体和开发服务器。 -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>tauri.localhost</domain>
+        <domain>ipc.localhost</domain>
+        <domain>127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

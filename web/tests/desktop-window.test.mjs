@@ -16,7 +16,7 @@ test('统一可见状态处理原生初始值、后续事件及异步监听注�
       core: { async invoke() {
         const pending = new Promise(resolve => { hostSnapshot = resolve; });
         registered.set('platform', (registered.get('platform') ?? 0) + 1);
-        if (registered.get('platform') === 1) return { tray: true };
+        if (registered.get('platform') === 1) return { os: 'windows', tray: true, downloads: true };
         return pending;
       } },
       event: { async listen(name, handler) {
@@ -29,10 +29,15 @@ test('统一可见状态处理原生初始值、后续事件及异步监听注�
   };
   const scope = effectScope();
   try {
-    const { pageVisible, trackPageVisibility, listenDesktop } = await import('../src/platform/window.ts');
+    const platform = await import('../src/platform/native.ts');
+    await platform.nativePlatform();
+    assert.equal(platform.isNativeHost, true);
+    assert.equal(platform.isDesktop, true);
+    assert.equal(platform.supportsDownloads, true);
+    const { pageVisible, trackPageVisibility, listenNative } = await import('../src/platform/window.ts');
     scope.run(() => {
       trackPageVisibility();
-      void listenDesktop('late', () => { throw new Error('卸载后不应处理事件'); });
+      void listenNative('late', () => { throw new Error('卸载后不应处理事件'); });
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(registered.get('desktop-main-hidden'), 1);

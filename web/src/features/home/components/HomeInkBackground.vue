@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent, inject, onUnmounted, ref } from 'vue';
 import 'ink-breath/vue.css';
+import 'ink-breath/fonts.css';
 import { pageVisible } from '../../../platform/window';
 import { APPEARANCE, type Appearance } from '../../../appearance/theme';
 import { useReducedMotion } from '../../../composables/useReducedMotion';

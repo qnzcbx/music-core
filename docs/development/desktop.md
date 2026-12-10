@@ -18,8 +18,8 @@
 
 ```bash
 pnpm --dir web install --frozen-lockfile
-pnpm --dir desktop install --frozen-lockfile
-pnpm --dir desktop dev
+pnpm --dir app install --frozen-lockfile
+pnpm --dir app dev
 ```
 
 ## 构建 Windows 安装包
@@ -27,10 +27,10 @@ pnpm --dir desktop dev
 完成依赖安装后，停止开发进程或另开一个终端，再从仓库根目录执行：
 
 ```bash
-pnpm --dir desktop exec tauri build --bundles nsis
+pnpm --dir app exec tauri build --bundles nsis
 ```
 
-安装包输出到 `desktop/src-tauri/target/release/bundle/nsis/`。如果只需要编译 Release 程序，可使用 `pnpm --dir desktop exec tauri build --no-bundle`。Release EXE 位于 `desktop/src-tauri/target/release/`。
+安装包输出到 `app/src-tauri/target/release/bundle/nsis/`。如果只需要编译 Release 程序，可使用 `pnpm --dir app exec tauri build --no-bundle`。Release EXE 位于 `app/src-tauri/target/release/`。
 
 ### 可选的 FLAC 转 MP3
 

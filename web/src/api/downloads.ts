@@ -5,7 +5,7 @@ import type {
   SavedDownloadFile,
   TrackIdentity,
 } from '../types/core';
-import { isDesktop } from '../platform/desktop';
+import { isNativeHost } from '../platform/native';
 import { requestJson } from './http';
 import { invokeCore } from './transport';
 
@@ -13,7 +13,7 @@ export const supportedDownloadQualities = ['auto', 'standard', 'high', 'lossless
 export type Choice<T> = { status: 'selected'; value: T } | { status: 'cancelled' };
 
 export async function createDownload(body: DownloadRequest) {
-  if (isDesktop) {
+  if (isNativeHost) {
     const result = await invokeCore<Choice<DownloadTask>>(
       { op: 'downloadCreate', payload: body },
       { mutation: true },
@@ -33,7 +33,7 @@ export const listDownloadFiles = (signal?: AbortSignal) =>
   requestJson<SavedDownloadFile[]>('/api/downloads/files', { signal });
 
 export async function updateDownload(id: string, operation: 'cancel' | 'retry') {
-  if (isDesktop) {
+  if (isNativeHost) {
     if (operation === 'cancel')
       return invokeCore<DownloadTask>(
         { op: 'downloadCancel', payload: { id } },
@@ -60,7 +60,7 @@ export const removeDownloadFile = (fileId: string, deleteFile: boolean) =>
   );
 
 export function checkDownloadQuality(body: DownloadRequest, signal?: AbortSignal) {
-  return isDesktop
+  return isNativeHost
     ? invokeCore<DownloadQualityOption>(
         { op: 'downloadOptions', payload: body },
         { signal, timeoutMs: 55_000 },
@@ -94,12 +94,12 @@ export type DownloadSettings = {
 };
 
 export const getDownloadSettings = () =>
-  isDesktop
+  isNativeHost
     ? invokeCore<DownloadSettings>({ op: 'downloadSettings' }, { timeoutMs: 20_000 })
     : requestJson<DownloadSettings>('/api/downloads/settings');
 
 export const saveDownloadNaming = (naming: string) =>
-  isDesktop
+  isNativeHost
     ? invokeCore<DownloadSettings>(
         { op: 'downloadNaming', payload: { naming } },
         { mutation: true },

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { bridge, isDesktop } from '../platform/desktop';
-import { desktopCapabilities } from '../platform/window';
+import { bridge, isNativeHost, supportsDownloads } from '../platform/native';
+import { nativeCapabilities } from '../platform/window';
 import { useHomeBackground } from '../features/home/background';
 import { inject, ref, onUnmounted, watch } from 'vue';
 import { APPEARANCE, type Appearance } from '../appearance/theme';
@@ -44,7 +44,7 @@ async function setCloseAction(action?: CloseAction) {
     closeActionPending.value = false;
   }
 }
-watch(() => desktopCapabilities.value?.tray, (available) => {
+watch(() => nativeCapabilities.value?.tray, (available) => {
   if (available) void setCloseAction();
 }, { immediate: true });
 
@@ -76,7 +76,7 @@ const {
 <template>
   <section class="settings-view">
     <h1 class="page-title">设置</h1>
-    <section v-if="desktopCapabilities?.tray">
+    <section v-if="nativeCapabilities?.tray">
       <h2>关闭窗口时</h2>
       <fieldset aria-label="关闭窗口时" :disabled="closeActionPending">
         <label
@@ -138,8 +138,8 @@ const {
       />
     </section>
 
-    <section>
-      <h2>{{ isDesktop ? '下载与缓存' : '下载' }}</h2>
+    <section v-if="supportsDownloads || nativeCapabilities?.mediaCache">
+      <h2>{{ isNativeHost ? (supportsDownloads ? '下载与缓存' : '缓存') : '下载' }}</h2>
       <DownloadSettings />
     </section>
     <section>

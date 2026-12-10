@@ -9,7 +9,7 @@ import Check from '~icons/lucide/check';
 import Lock from '~icons/lucide/lock';
 import Gear from '~icons/lucide/settings-2';
 import Close from '~icons/lucide/x';
-import { bridge } from '../platform/desktop';
+import { bridge } from '../platform/native';
 import {
   acceptSnapshot,
   lyricChannel,

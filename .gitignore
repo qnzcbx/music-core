@@ -17,11 +17,12 @@ downloads/
 *.tmp
 .coverage
 htmlcov/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
+app/src-tauri/target/
+app/src-tauri/gen/*
+!app/src-tauri/gen/android/
 /docs/tasks/
 /docs/archive/
 AGENTS.md
 
-desktop/src-tauri/resources/tools/*
-!desktop/src-tauri/resources/tools/README.md
+app/src-tauri/resources/tools/*
+!app/src-tauri/resources/tools/README.md

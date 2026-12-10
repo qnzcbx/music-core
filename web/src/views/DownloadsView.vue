@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { supportsDownloads } from '../platform/native';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useCoreClient } from '../composables/useCoreClient';
 import DesktopLocalLibrary from '../components/download/DesktopLocalLibrary.vue';
@@ -75,7 +76,13 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="downloads-view">
+  <section v-if="!supportsDownloads" class="downloads-view">
+    <header class="downloads-heading">
+      <h1 class="page-title">下载</h1>
+    </header>
+    <p class="download-empty">当前版本暂不支持下载歌曲和本地曲库。</p>
+  </section>
+  <section v-else class="downloads-view">
     <header class="downloads-heading">
       <h1 class="page-title">
         {{ downloads.desktopMode || downloads.localMode.value ? '本地和下载' : '下载任务' }}

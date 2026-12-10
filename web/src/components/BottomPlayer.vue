@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { desktopCapabilities } from '../platform/window';
+import { supportsDownloads } from '../platform/native';
+import { nativeCapabilities } from '../platform/window';
 import { desktopLyrics } from '../composables/useDesktopLyrics';
 import { useCoreClient } from '../composables/useCoreClient';
 import { usePlayerVisuals } from '../composables/usePlayerTransition';
@@ -195,7 +196,7 @@ function seek(event: Event) {
       class="player-tools"
     >
       <button
-        v-if="!immersive"
+        v-if="!immersive && supportsDownloads"
         aria-label="下载当前歌曲"
         title="下载当前歌曲"
         :disabled="!downloadable"
@@ -221,22 +222,22 @@ function seek(event: Event) {
       </button>
       <button
         v-else
-        :disabled="desktopCapabilities?.desktopLyrics ? desktopLyrics.pending.value : !selected"
-        :aria-pressed="desktopCapabilities?.desktopLyrics ? desktopLyrics.open.value : undefined"
+        :disabled="nativeCapabilities?.desktopLyrics ? desktopLyrics.pending.value : !selected"
+        :aria-pressed="nativeCapabilities?.desktopLyrics ? desktopLyrics.open.value : undefined"
         :title="
-          desktopCapabilities?.desktopLyrics
+          nativeCapabilities?.desktopLyrics
             ? desktopLyrics.error.value ||
               (desktopLyrics.open.value ? '收起桌面歌词' : '打开桌面歌词')
             : '查看歌词'
         "
         :aria-label="
-          desktopCapabilities?.desktopLyrics
+          nativeCapabilities?.desktopLyrics
             ? desktopLyrics.open.value
               ? '收起桌面歌词'
               : '打开桌面歌词'
             : '查看歌词'
         "
-        @click="desktopCapabilities?.desktopLyrics ? desktopLyrics.toggle() : visuals.open()"
+        @click="nativeCapabilities?.desktopLyrics ? desktopLyrics.toggle() : visuals.open()"
       >
         词
       </button>

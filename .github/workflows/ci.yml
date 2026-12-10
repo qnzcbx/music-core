@@ -86,7 +86,7 @@ jobs:
           cache: true
           cache_dependency_path: |
             web/pnpm-lock.yaml
-            desktop/pnpm-lock.yaml
+            app/pnpm-lock.yaml
       - name: Install stable Rust MSVC
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
@@ -94,17 +94,17 @@ jobs:
           rustc -vV
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop/src-tauri
+          workspaces: app/src-tauri
       - name: Install Web dependencies
         working-directory: web
         run: pnpm install --frozen-lockfile
       - name: Install Tauri CLI
-        working-directory: desktop
+        working-directory: app
         run: pnpm install --frozen-lockfile
       - name: Build frontend for Rust tests
         working-directory: web
         run: pnpm build
       - name: Test Rust
-        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml
       - name: Build Windows Release executable
-        run: pnpm --dir desktop exec tauri build --no-bundle
+        run: pnpm --dir app exec tauri build --no-bundle

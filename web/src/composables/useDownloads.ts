@@ -10,7 +10,7 @@ import {
 } from '../api/downloads';
 import { ApiError } from '../api/http';
 import { getDownloadSettings } from '../api/downloads';
-import { isDesktop as desktopDownloads } from '../platform/desktop';
+import { isNativeHost, supportsDownloads } from '../platform/native';
 import { pageVisible } from '../platform/window';
 import { downloadError } from '../utils/download-display';
 import { trackIdentity, queueKey } from '../utils/player-queue';
@@ -117,6 +117,7 @@ export function useDownloads() {
     operations = new Map<string, Promise<DownloadTask | undefined>>();
   const downloadSong = shallowRef<SearchEntry | null>(null);
   function choose(song: SearchEntry) {
+    if (!supportsDownloads) return;
     trackIdentity(song);
     downloadSong.value = song;
   }
@@ -144,8 +145,8 @@ export function useDownloads() {
     tasks.value = [...tasks.value.filter((t) => t.id !== task.id), task];
   }
   function refresh(withFiles = true): Promise<void> {
-    if (disposed) return Promise.resolve();
-    if (withFiles && !desktopDownloads) wantFiles = true;
+    if (disposed || !supportsDownloads) return Promise.resolve();
+    if (withFiles && !isNativeHost) wantFiles = true;
     if (inflight) return inflight;
     clearTimeout(timer);
     loading.value = true;
@@ -154,7 +155,7 @@ export function useDownloads() {
     queries.add(request);
     inflight = (async () => {
       try {
-        if (desktopDownloads) {
+        if (isNativeHost) {
           const snapshot = await pollDesktopDownloads(request.signal);
           if (disposed || token !== revision) return;
           tasks.value = snapshot.tasks;
@@ -284,7 +285,7 @@ export function useDownloads() {
           queueKey(task.identity) === key &&
           (task.quality ?? 'auto') === quality &&
           (task.outputMode ?? 'original') === outputMode &&
-          (desktopDownloads
+          (isNativeHost
             ? activeDownload(task)
             : task.status !== 'completed' || files.value.some((f) => f.fileId === task.fileId)),
       );
@@ -325,7 +326,7 @@ export function useDownloads() {
       operation === 'retry' ? '已发起重试' : '已更新任务状态',
     );
     if (result && operation === 'retry') {
-      if (desktopDownloads) tasks.value = tasks.value.filter((row) => row.id !== task.id);
+      if (isNativeHost) tasks.value = tasks.value.filter((row) => row.id !== task.id);
       else retried.value = { ...retried.value, [task.id]: result.id };
     }
     return result;
@@ -401,22 +402,23 @@ export function useDownloads() {
   };
   watch(pageVisible, visible);
   onMounted(() => {
+    if (!supportsDownloads) return;
     void getDownloadSettings()
       .then((value) => {
         localMode.value = value.mode === 'local';
       })
       .catch(() => {})
       .finally(() => void refresh());
-    if (desktopDownloads) window.addEventListener('focus', visible);
+    if (isNativeHost) window.addEventListener('focus', visible);
   });
   onScopeDispose(() => {
     disposed = true;
     clearTimeout(timer);
     for (const request of queries) request.abort();
-    if (desktopDownloads) window.removeEventListener('focus', visible);
+    if (isNativeHost) window.removeEventListener('focus', visible);
   });
   return {
-    desktopMode: desktopDownloads,
+    desktopMode: isNativeHost && supportsDownloads,
     localMode,
     deliveries,
     deliver,

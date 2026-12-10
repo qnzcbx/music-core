@@ -7,8 +7,9 @@ import {
   type DownloadSettings as Settings,
   type Choice,
 } from '../api/downloads';
+import { isNativeHost, supportsDownloads } from '../platform/native';
 import { invokeCore } from '../api/transport';
-import { desktopCapabilities } from '../platform/window';
+import { nativeCapabilities } from '../platform/window';
 
 const settings = ref<Settings>();
 const error = ref('');
@@ -38,7 +39,9 @@ async function operateCache(action: 'open' | (typeof cacheActions)[number]['valu
       await invokeCore({ op: 'cacheOpen' }, { mutation: true });
     } else {
       await invokeCore({ op: 'cacheClear', payload: { scope: action } }, { mutation: true });
-      cacheFeedback.value = '已清理所选缓存，下载歌曲的离线资源已保留。';
+      cacheFeedback.value = supportsDownloads
+        ? '已清理所选缓存，下载歌曲的离线资源已保留。'
+        : '已清理所选缓存。';
     }
   } catch (reason) {
     if (reason instanceof ApiError && reason.code === 'outcome_unknown') {
@@ -58,7 +61,7 @@ async function load() {
   }
 }
 watch(
-  () => desktopCapabilities.value?.mediaCache,
+  () => nativeCapabilities.value?.mediaCache,
   async (available) => {
     if (!available) return;
     try {
@@ -75,6 +78,10 @@ watch(
 );
 
 async function authorize() {
+  if (isNativeHost) {
+    if (supportsDownloads) await load();
+    return;
+  }
   try {
     sessionStorage.removeItem('library-admin');
   } catch {
@@ -288,58 +295,61 @@ async function change(naming: string) {
           {{ choice.label }}
         </label>
       </fieldset>
-      <template v-if="settings.mode === 'desktop'">
-        <section
-          class="desktop-directory cache-row"
-          aria-labelledby="cache-directory-heading"
-        >
-          <h3 id="cache-directory-heading">歌曲缓存设置</h3>
-          <div class="desktop-directory-fields">
-            <p>封面和歌词缓存在此文件夹。</p>
-            <div class="desktop-directory-actions">
-              <input
-                class="path-input"
-                aria-label="歌曲缓存目录"
-                :value="cacheDirectory"
-                readonly
-              />
-              <button
-                type="button"
-                :disabled="cacheBusy || !cacheDirectory"
-                @click="operateCache('open')"
-              >
-                打开文件夹
-              </button>
-            </div>
-          </div>
-        </section>
-        <section
-          class="desktop-directory cache-row cache-usage"
-          aria-labelledby="cache-usage-heading"
-        >
-          <h3 id="cache-usage-heading">缓存占用设置</h3>
-          <div class="desktop-directory-fields">
-            <div class="desktop-directory-actions">
-              <button
-                v-for="action in cacheActions"
-                :key="action.value"
-                type="button"
-                :disabled="cacheBusy || !cacheDirectory"
-                @click="operateCache(action.value)"
-              >
-                {{ action.label }}
-              </button>
-            </div>
-            <p>仅清理普通缓存，已下载歌曲的离线封面和歌词会保留。</p>
-            <p
-              v-if="cacheFeedback"
-              role="status"
+    </template>
+    <template v-if="nativeCapabilities?.mediaCache">
+      <section
+        v-if="supportsDownloads"
+        class="desktop-directory cache-row"
+        aria-labelledby="cache-directory-heading"
+      >
+        <h3 id="cache-directory-heading">歌曲缓存设置</h3>
+        <div class="desktop-directory-fields">
+          <p>封面和歌词缓存在此文件夹。</p>
+          <div class="desktop-directory-actions">
+            <input
+              class="path-input"
+              aria-label="歌曲缓存目录"
+              :value="cacheDirectory"
+              readonly
+            />
+            <button
+              type="button"
+              :disabled="cacheBusy || !cacheDirectory"
+              @click="operateCache('open')"
             >
-              {{ cacheFeedback }}
-            </p>
+              打开文件夹
+            </button>
           </div>
-        </section>
-      </template>
+        </div>
+      </section>
+      <section
+        class="desktop-directory cache-row cache-usage"
+        aria-labelledby="cache-usage-heading"
+      >
+        <h3 id="cache-usage-heading">缓存占用设置</h3>
+        <div class="desktop-directory-fields">
+          <div class="desktop-directory-actions">
+            <button
+              v-for="action in cacheActions"
+              :key="action.value"
+              type="button"
+              :disabled="cacheBusy || !cacheDirectory"
+              @click="operateCache(action.value)"
+            >
+              {{ action.label }}
+            </button>
+          </div>
+          <p v-if="supportsDownloads">仅清理普通缓存，已下载歌曲的离线封面和歌词会保留。</p>
+          <p
+            v-if="cacheFeedback"
+            role="status"
+          >
+            {{ cacheFeedback }}
+          </p>
+        </div>
+      </section>
+    </template>
+    <template v-if="settings">
       <dialog
         ref="dialog"
         class="directory-dialog"

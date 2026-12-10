@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { supportsDownloads } from '../platform/native';
 import { computed } from 'vue';
 import { useCoreClient } from '../composables/useCoreClient';
 const { player, downloads } = useCoreClient();
@@ -114,6 +115,7 @@ function download() {
     >
       <PlayNextButton :song="song" class="song-action action-play-next" />
       <button
+        v-if="supportsDownloads"
         :disabled="
           !!downloadBlockReason(song) ||
           downloadUnsupported ||

@@ -1,5 +1,5 @@
 import type { LyricDocument, MediaRepresentation, OpenResponse, TrackIdentity } from '../types/core';
-import { desktopPlatform, isDesktop } from '../platform/desktop.ts';
+import { nativePlatform, isNativeHost } from '../platform/native.ts';
 import { ApiError } from './error.ts';
 import { requestJson } from './http.ts';
 import { invokeCore } from './transport.ts';
@@ -16,7 +16,7 @@ type OnlineSession = Session & {
 type LocalSession = Session & { cover?: string | null; lyrics?: LyricDocument | null };
 
 export function closePlayback(playbackId: string): Promise<void> {
-  if (isDesktop) {
+  if (isNativeHost) {
     if (!/^[a-f0-9]{32}$/.test(playbackId)) return Promise.resolve();
     return invokeCore({ op: 'playbackClose', payload: { playbackId } });
   }
@@ -28,8 +28,8 @@ async function validateSession(session: Session) {
   const { playbackId, streamUrl } = session ?? {};
   try {
     if (typeof playbackId !== 'string' || typeof streamUrl !== 'string') throw new Error();
-    if (isDesktop) {
-      const { mediaPort } = await desktopPlatform();
+    if (isNativeHost) {
+      const { mediaPort } = await nativePlatform();
       if (!/^[a-f0-9]{32}$/.test(playbackId) ||
           streamUrl !== `http://127.0.0.1:${mediaPort}/api/playback/${playbackId}/stream`) throw new Error();
     } else {
@@ -51,7 +51,7 @@ export async function openLocalPlayback(id: string) {
 
 async function openPlayback(identity: TrackIdentity): Promise<OnlineSession> {
   let session: OnlineSession;
-  if (isDesktop) {
+  if (isNativeHost) {
     session = await invokeCore({ op: 'playbackOpen', payload: { identity } });
   } else {
     const open = await requestJson<OpenResponse>('/api/playback/open', {
@@ -68,7 +68,7 @@ async function openPlayback(identity: TrackIdentity): Promise<OnlineSession> {
 }
 
 async function renewPlayback(playbackId: string): Promise<void> {
-  if (isDesktop) return invokeCore({ op: 'playbackRenew', payload: { playbackId } });
+  if (isNativeHost) return invokeCore({ op: 'playbackRenew', payload: { playbackId } });
   return requestJson(`/api/playback/${playbackId}/renew`, { method: 'POST' });
 }
 

@@ -4,7 +4,7 @@ import { useStorage } from '@vueuse/core';
 import { RecoveryPlayer } from './recovery-player.mjs';
 import { invokeCore } from '../api/transport';
 import { closePlayback, openLocalPlayback, playbackOperations } from '../api/playback';
-import { isDesktop } from '../platform/desktop';
+import { isNativeHost } from '../platform/native';
 import { isLocalSong, type PlayableSong } from '../types/music';
 import { localStreamUrl, listDownloadFiles } from '../api/downloads';
 import type { SavedDownloadFile, DownloadTask } from '../types/core';
@@ -157,11 +157,11 @@ export function usePlayer() {
     clearTimeout(timer);
     timer = undefined;
     localLyrics.value = null;
-    selected.value = isDesktop && !isLocalSong(song) ? {...song, cover:null} : song;
+    selected.value = isNativeHost && !isLocalSong(song) ? {...song, cover:null} : song;
     if (!isLocalSong(song)) {
       localIntent.value = false;
       const identity = trackIdentity(song);
-      if (isDesktop) {
+      if (isNativeHost) {
         void invokeCore<{ cover: string | null }>({
           op: 'cachedCover', payload: { identity, cover: song.cover },
         }, { timeoutMs: 20_000 }).then(({cover}) => {
@@ -181,7 +181,7 @@ export function usePlayer() {
     localAbort = new AbortController();
     const signal = localAbort.signal;
     try {
-      if (isDesktop) {
+      if (isNativeHost) {
         const session = await openLocalPlayback(song.fileId);
         if (revision !== selectionRevision || disposed || signal.aborted) {
           closeDesktopLocal(session.playbackId);
@@ -219,7 +219,7 @@ export function usePlayer() {
       if (revision !== selectionRevision || disposed) return;
       closeDesktopLocal();
       phase.value = 'error';
-      message.value = isDesktop && reason instanceof Error ? reason.message : '本地文件无法读取，请刷新下载列表';
+      message.value = isNativeHost && reason instanceof Error ? reason.message : '本地文件无法读取，请刷新下载列表';
       localIntent.value = false;
       return;
     }

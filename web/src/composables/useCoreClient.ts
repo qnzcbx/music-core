@@ -1,6 +1,7 @@
 import { computed, inject, provide, readonly, ref, type InjectionKey, type Ref } from 'vue';
 import { desktopLyrics, publishDesktopLyrics } from './useDesktopLyrics';
-import { listenDesktop, trackPageVisibility } from '../platform/window';
+import { listenNative, trackPageVisibility } from '../platform/window';
+import { isDesktop } from '../platform/native';
 import { bindDesktopTray } from '../platform/tray';
 import { usePlayer } from '../player/usePlayer';
 import { isLocalSong } from '../types/music';
@@ -36,9 +37,11 @@ export function provideCoreClient() {
   };
   const coverRevision = ref(0);
   trackPageVisibility();
-  void listenDesktop('desktop-cached-covers-changed', () => { coverRevision.value++; });
-  bindDesktopTray(player, desktopLyrics.toggle);
-  publishDesktopLyrics(player, lyrics);
+  void listenNative('cached-covers-changed', () => { coverRevision.value++; });
+  if (isDesktop) {
+    bindDesktopTray(player, desktopLyrics.toggle);
+    publishDesktopLyrics(player, lyrics);
+  }
   const client: CoreClient = {
     searchState: useCoreSearch(), player, lyrics, downloads: useDownloads(), coverRevision: readonly(coverRevision),
   };

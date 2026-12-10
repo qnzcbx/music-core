@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue';
-import { isDesktop } from '../../platform/desktop';
+import { isNativeHost, supportsDownloads } from '../../platform/native';
 import { MAX_QUEUE } from '../../player/player-persistence';
 import { invokeCore } from '../../api/transport';
 import { useCoreClient } from '../../composables/useCoreClient';
@@ -23,7 +23,7 @@ const manualUpNext = computed(() => new Set(navigation.upNextKeys));
 // 运行时的 URL 仅用于展示，绝不并入持久化的队列元数据。
 const cachedCovers = shallowRef(new Map<string, string>());
 
-if (isDesktop) {
+if (isNativeHost) {
   watch(
     [() => entries.value.slice(0, MAX_QUEUE), coverRevision],
     async ([batch], _, onCleanup) => {
@@ -171,7 +171,7 @@ function downloadEntry(entry: QueueEntry) {
             <small aria-hidden="true">{{ entry.metadata.artist }}</small>
           </button>
           <button
-            v-if="!('kind' in entry)"
+            v-if="supportsDownloads && !('kind' in entry)"
             class="queue-download"
             :aria-label="`下载 ${entry.metadata.title}`"
             @click.stop="downloadEntry(entry)"

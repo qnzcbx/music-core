@@ -22,17 +22,17 @@ FLAC 转 MP3 是拾音 Windows x64 桌面版的可选功能。不准备转码工
 
 ## 准备工具并打包
 
-在仓库根目录打开 **PowerShell**，把下面的路径替换为你手上的已验证 ZIP。脚本先校验 ZIP，再在临时目录解压，核对两个 EXE 并检查 `libmp3lame`。全部通过后才写到 `desktop/src-tauri/resources/tools/`，同时准备 `FFmpeg-LICENSE` 和 `FFmpeg-README.txt`。
+在仓库根目录打开 **PowerShell**，把下面的路径替换为你手上的已验证 ZIP。脚本先校验 ZIP，再在临时目录解压，核对两个 EXE 并检查 `libmp3lame`。全部通过后才写到 `app/src-tauri/resources/tools/`，同时准备 `FFmpeg-LICENSE` 和 `FFmpeg-README.txt`。
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
     $archive = 'C:\path\to\ffmpeg-master-latest-win64-lgpl-audio.zip'
 
-    & ./desktop/scripts/prepare-transcode.ps1 -FfmpegArchive $archive
+    & ./app/scripts/prepare-transcode.ps1 -FfmpegArchive $archive
     if (-not $?) { throw '转码工具准备失败，已停止打包。' }
 
-    pnpm --dir desktop exec tauri build --bundles nsis
+    pnpm --dir app exec tauri build --bundles nsis
     if ($LASTEXITCODE -ne 0) { throw 'Windows 安装包构建失败。' }
 }
 ```

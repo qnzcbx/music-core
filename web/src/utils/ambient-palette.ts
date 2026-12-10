@@ -1,6 +1,6 @@
 import { CLOVER_COVER } from './displayed-cover.ts';
 import { invokeCore } from '../api/transport.ts';
-import { isDesktop } from '../platform/desktop.ts';
+import { isNativeHost } from '../platform/native.ts';
 
 export type RGB = readonly [number, number, number];
 export interface AmbientPalette {
@@ -227,7 +227,7 @@ export function coverReadUrl(value: string): string | null {
   return null;
 }
 async function paletteRelayUrl(value: string): Promise<string | null> {
-  if (!isDesktop) return coverReadUrl(value);
+  if (!isNativeHost) return coverReadUrl(value);
   if (!value.startsWith('https://')) return null;
   const result = await invokeCore<{ url: string }>({
     op: 'paletteRelay', payload: { url: value },
@@ -316,7 +316,7 @@ export async function extractWithDiagnostic(
     };
   } catch (first) {
     let failure = first;
-    const canRelay = url !== CLOVER_COVER && (isDesktop || !!coverReadUrl(url));
+    const canRelay = url !== CLOVER_COVER && (isNativeHost || !!coverReadUrl(url));
     // 匿名加载失败时，区分“展示也失败”和“可展示但像素被跨域保护”。
     if (canRelay && first instanceof CoverPaletteError && first.stage === 'image-request-failed') {
       try {
