@@ -703,7 +703,7 @@ packages:
 
   ink-breath@file:vendor/ink-breath-0.2.2.tgz:
     resolution: {integrity: sha512-EMLMNx1iwK6WYdmfdT5aMDsp6Z84/QZ/lqMDalFnPazDJnKWGommJk6UyOStZmsCccbAp5uD19DPxWv5D6eAZw==, tarball: file:vendor/ink-breath-0.2.2.tgz}
-    version: 0.2.1
+    version: 0.2.2
     peerDependencies:
       vue: ^3.5.0
     peerDependenciesMeta:
