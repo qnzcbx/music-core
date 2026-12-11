@@ -7,7 +7,7 @@ import {
   type DownloadSettings as Settings,
   type Choice,
 } from '../api/downloads';
-import { isNativeHost, supportsDownloads } from '../platform/native';
+import { isAndroid, isNativeHost, supportsDownloads } from '../platform/native';
 import { invokeCore } from '../api/transport';
 import { nativeCapabilities } from '../platform/window';
 
@@ -249,21 +249,21 @@ async function change(naming: string) {
               <button
                 type="button"
                 :disabled="saving"
-                @click="desktopDirectory('choose')"
+                v-if="!isAndroid" @click="desktopDirectory('choose')"
               >
                 更改目录
               </button>
               <button
                 type="button"
                 :disabled="saving"
-                @click="desktopDirectory('open')"
+                v-if="!isAndroid" @click="desktopDirectory('open')"
               >
                 打开文件夹
               </button>
               <button
                 type="button"
                 :disabled="saving || settings.usingDefaultDirectory"
-                @click="desktopDirectory('reset')"
+                v-if="!isAndroid" @click="desktopDirectory('reset')"
               >
                 恢复默认
               </button>
@@ -298,7 +298,7 @@ async function change(naming: string) {
     </template>
     <template v-if="nativeCapabilities?.mediaCache">
       <section
-        v-if="supportsDownloads"
+        v-if="supportsDownloads && !isAndroid"
         class="desktop-directory cache-row"
         aria-labelledby="cache-directory-heading"
       >

@@ -1,16 +1,21 @@
+#[cfg(any(target_os = "android", test))]
+mod android_publish;
+#[cfg(target_os = "android")]
+mod android_storage;
 mod covers;
 mod core_ipc;
 #[cfg(windows)]
 mod delete_plan;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 mod download_history;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 mod download_media;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 mod download_resolver;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 mod downloads;
 mod fallback;
+mod local_audio;
 #[cfg(windows)]
 mod local_library;
 mod lyrics;
@@ -38,7 +43,7 @@ struct CoreState {
     port: u16,
     fallbacks: fallback::Config,
     covers: covers::Covers,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     downloads: downloads::Downloads,
     #[cfg(windows)]
     library: std::sync::Arc<std::sync::Mutex<local_library::Library>>,
@@ -46,7 +51,10 @@ struct CoreState {
 }
 
 #[tauri::command]
-fn native_platform(window: tauri::WebviewWindow, state: tauri::State<'_, CoreState>) -> Value {
+async fn native_platform(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, CoreState>,
+) -> Result<Value, ()> {
     #[cfg(windows)]
     let tray = desktop_tray::available(window.app_handle());
     #[cfg(not(windows))]
@@ -61,18 +69,31 @@ fn native_platform(window: tauri::WebviewWindow, state: tauri::State<'_, CoreSta
         .is_some_and(|lyrics| lyrics.is_visible().unwrap_or(false));
     #[cfg(not(windows))]
     let lyrics_visible = false;
-    json!({
+    #[cfg(target_os = "android")]
+    let downloads = {
+        let manager = state.downloads.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            manager.initialize_android().is_ok()
+                && manager.android.as_ref().is_some_and(android_storage::AndroidStorage::public_downloads)
+        })
+        .await
+        .unwrap_or(false)
+    };
+    #[cfg(not(target_os = "android"))]
+    let downloads = cfg!(windows);
+    Ok(json!({
         "os": std::env::consts::OS,
         "window": window.label(),
         "mediaPort": state.port,
-        "downloads": cfg!(windows),
+        "downloads": downloads,
+        "localLibrary": cfg!(any(windows, target_os = "android")),
         "tray": tray,
         "desktopLyrics": cfg!(windows),
         "recycle": cfg!(windows),
         "mediaCache": state.covers.1.is_some(),
         "hidden": hidden,
         "lyricsVisible": lyrics_visible
-    })
+    }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -82,6 +103,8 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
         desktop_window::restore(app);
     }));
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android_storage::plugin());
     let builder = builder
         .setup(|app| {
             let fallbacks = fallback::Config::from_env().map_err(std::io::Error::other)?;
@@ -162,6 +185,24 @@ pub fn run() {
                     downloads.tools_dir = Some(app.path().resource_dir()?.join("tools"));
                     downloads
                 },
+                #[cfg(target_os = "android")]
+                downloads: {
+                    let storage = android_storage::AndroidStorage::new(
+                        app.state::<tauri::plugin::PluginHandle<tauri::Wry>>().inner().clone(),
+                        data_dir.join("android-downloads"),
+                    );
+                    let mut downloads = downloads::Downloads::with_database(db, storage.temp_dir());
+                    downloads.android = Some(storage);
+                    downloads.media_covers = covers.clone();
+                    downloads.sessions = Some(sessions.clone());
+                    let startup = downloads.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = startup.initialize_android() {
+                            eprintln!("Android 下载初始化失败: {error}");
+                        }
+                    });
+                    downloads
+                },
             });
             #[cfg(windows)]
             if let Err(error) = desktop_window::setup(app.handle()).and_then(|_| desktop_tray::setup(app.handle())) {
@@ -181,7 +222,7 @@ pub fn run() {
                 }
             }
         });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     let exit_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     builder
         .invoke_handler(tauri::generate_handler![
@@ -207,7 +248,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("拾音应用初始化失败")
         .run(move |app, event| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 use std::sync::atomic::Ordering;
                 if !exit_ready.load(Ordering::Acquire) {

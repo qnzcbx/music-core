@@ -66,6 +66,8 @@ pnpm dev
 
 桌面开发、构建和验收记录见[桌面开发说明](docs/development/desktop.md)。
 
+Android 真机运行和 APK 打包见[移动版运行指南](docs/development/android.md)。
+
 - [开发环境与验证](docs/development/setup.md)
 - [系统架构概览](docs/architecture/overview.md)
 - [后端专用说明](server/README.md)

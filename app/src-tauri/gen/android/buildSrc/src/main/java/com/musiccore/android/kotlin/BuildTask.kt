@@ -55,10 +55,12 @@ abstract class BuildTask : DefaultTask() {
         val rootDirRel = rootDirRel ?: throw GradleException("rootDirRel cannot be null")
         val target = target ?: throw GradleException("target cannot be null")
         val release = release ?: throw GradleException("release cannot be null")
-        val args = listOf("tauri", "android", "android-studio-script");
+        val args = listOf("exec", "tauri", "android", "android-studio-script")
+        // Tauri CLI 安装在 app/package.json 所在目录。
+        val appDir = File(projectDir, rootDirRel).canonicalFile.parentFile
 
         execOperations.exec {
-            workingDir(File(projectDir, rootDirRel))
+            workingDir(appDir)
             executable(executable)
             args(args)
             if (logger.isEnabled(LogLevel.DEBUG)) {

@@ -14,6 +14,7 @@ import { ApiError } from '../../api/http';
 import { invokeCore } from '../../api/transport';
 import type { Choice } from '../../api/downloads';
 import { useCoreClient } from '../../composables/useCoreClient';
+import { isAndroid } from '../../platform/native';
 
 import LibraryToolbar from './LibraryToolbar.vue';
 import { librarySong, matchesLibrarySearch } from '../../utils/library-songs';
@@ -24,6 +25,7 @@ type Library = {
   songs: DesktopSong[];
   downloads: DesktopSong[];
   directories: { id: string; path: string; available: boolean }[];
+  rejected?: number;
 };
 
 const { downloads, coverRevision, player } = useCoreClient();
@@ -37,6 +39,7 @@ const songs = computed(() =>
 const visibleSongs = computed(() => songs.value.filter((song) => matchesLibrarySearch(song, query.value)));
 const playable = computed(() => visibleSongs.value.filter((song) => song.available));
 const queueNotice = ref('');
+const importNotice = ref('');
 async function playAll() {
   const { skipped } = await player.queue.playAll(playable.value.map((song) => librarySong(song.id, song)));
   queueNotice.value = skipped ? `队列已满，${skipped} 首未加入` : '';
@@ -101,6 +104,11 @@ async function refresh(action?: 'files' | 'choose' | 'refresh' | 'remove', id?: 
       const result = await invokeCore<Choice<Library>>(request, { mutation: true });
       if (revision !== removalRevision || result.status === 'cancelled') return;
       library.value = result.value;
+      if (action === 'files') {
+        importNotice.value = result.value.rejected
+          ? `${result.value.rejected} 个文件缺少持久授权或无法读取为可拖动的音频。`
+          : '';
+      }
     }
     loaded.value = true;
   } catch (reason) {
@@ -146,7 +154,10 @@ watch(
     <LibraryToolbar :key="tab" v-model="query" :can-play="playable.length > 0"
       :can-search="loaded && !empty" @play="playAll">
       <template v-if="tab === 'local'">
-        <DropdownMenuRoot>
+        <button v-if="isAndroid" class="library-toolbar-action" type="button" :disabled="busy" @click="refresh('files')">
+          <CirclePlusIcon aria-hidden="true" /> 导入音乐
+        </button>
+        <DropdownMenuRoot v-else>
           <DropdownMenuTrigger as-child>
             <button
               class="library-toolbar-action"
@@ -180,11 +191,12 @@ watch(
       </template>
     </LibraryToolbar>
     <p v-if="queueNotice" role="status">{{ queueNotice }}</p>
+    <p v-if="importNotice" role="status">{{ importNotice }}</p>
     <div v-if="tab === 'local' && empty" class="local-empty">
       <h2>还没有本地歌曲</h2>
-      <p>添加歌曲或文件夹，拾音下载的音乐也会出现在这里。</p>
+      <p>{{ '添加歌曲或文件夹，拾音下载的音乐也会出现在这里。' }}</p>
     </div>
-    <template v-if="tab === 'local'">
+    <template v-if="tab === 'local' && !isAndroid">
       <dialog
         ref="scanDialog"
         class="scan-dialog scrollbar-thin"

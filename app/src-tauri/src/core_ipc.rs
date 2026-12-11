@@ -1,10 +1,8 @@
+#[cfg(any(windows, target_os = "android"))]
+use crate::downloads::Naming;
 use crate::{covers, fallback, lyrics, media_cache, provider, sessions, CoreState};
 #[cfg(windows)]
-use crate::{
-    delete_plan,
-    downloads::{DirectoryAction, Naming},
-    local_library,
-};
+use crate::{delete_plan, downloads::DirectoryAction, local_library};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -33,9 +31,9 @@ enum Operation {
     DownloadRetry(Id),
     DownloadDismiss(Id),
     DownloadSettings,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     DownloadNaming(DownloadNaming),
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     DownloadNaming(Value),
     #[cfg(windows)]
     DownloadDirectory(DownloadDirectory),
@@ -49,6 +47,8 @@ enum Operation {
     LibraryOpen(Id),
     LibraryReveal(Id),
     LibraryRemove(Id),
+    #[cfg(target_os = "android")]
+    LibraryDelete(Id),
     RecyclePrepare(RecycleTarget),
     RecycleCancel(Token),
     RecycleExecute(Token),
@@ -187,7 +187,7 @@ struct PlaybackOpen {
     identity: Identity,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DownloadNaming {
@@ -244,7 +244,7 @@ struct DownloadInput {
     cover: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 impl DownloadInput {
     fn checked(self) -> Result<Value, String> {
         self.identity.validate()?;
@@ -397,7 +397,13 @@ impl Fault {
                 "saved_file_missing",
                 404,
                 false,
-                "文件已移动或删除，记录中的原位置已不存在",
+                "文件已移动、删除或访问授权失效",
+            ),
+            "local_media_not_seekable" => (
+                "local_media_not_seekable",
+                415,
+                false,
+                "此文件来源无法提供可拖动的音频",
             ),
             "file_exists" => (
                 "file_exists",
@@ -417,7 +423,7 @@ impl Fault {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 fn selection(value: Value) -> Value {
     if value.is_null() {
         json!({ "status": "cancelled" })
@@ -433,7 +439,7 @@ fn renew(sessions: &sessions::Sessions, id: &str) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 async fn download_settings(state: &CoreState, naming: Option<Naming>) -> Result<Value, String> {
     let downloads = state.downloads.clone();
     tauri::async_runtime::spawn_blocking(move || downloads.settings(naming))
@@ -442,7 +448,7 @@ async fn download_settings(state: &CoreState, naming: Option<Naming>) -> Result<
 }
 
 async fn open_track_playback<F, Fut>(
-    #[cfg(windows)] downloads: &crate::downloads::Downloads,
+    #[cfg(any(windows, target_os = "android"))] downloads: &crate::downloads::Downloads,
     sessions: &sessions::Sessions,
     port: u16,
     identity: Value,
@@ -450,28 +456,41 @@ async fn open_track_playback<F, Fut>(
 ) -> Result<Value, String>
 where
     F: FnOnce(Value) -> Fut,
-    Fut: std::future::Future<Output = Result<(provider::Media, String, fallback::IdentityEvidence), String>>,
+    Fut: std::future::Future<
+        Output = Result<(provider::Media, String, fallback::IdentityEvidence), String>,
+    >,
 {
-    #[cfg(windows)]
-    if let Some(hit) = {
+    #[cfg(any(windows, target_os = "android"))]
+    if let Some((id, file_id, representation)) = {
         let lookup_downloads = downloads.clone();
         let lookup_identity = identity.clone();
+        let lookup_sessions = sessions.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            lookup_downloads.preferred_downloaded_playback(&lookup_identity)
+            #[cfg(target_os = "android")]
+            let _locked = lookup_downloads.android.as_ref()?.files.lock().ok()?;
+            let hit = lookup_downloads.preferred_downloaded_playback(&lookup_identity)?;
+            #[cfg(windows)]
+            let id = lookup_sessions.insert_track_local(lookup_identity, hit.path, hit.mime);
+            #[cfg(target_os = "android")]
+            let id = lookup_sessions.insert_local_entry(
+                Some(lookup_identity),
+                crate::local_audio::LocalAudio::Android(hit.descriptor),
+                hit.mime,
+            );
+            Some((id, hit.file_id, hit.representation))
         })
         .await
         .ok()
         .flatten()
     } {
-        let id = sessions.insert_track_local(identity.clone(), hit.path, hit.mime);
         return Ok(json!({
             "playbackId": id,
             "streamUrl": format!("http://127.0.0.1:{port}/api/playback/{id}/stream"),
             "expiresInSeconds": 120,
             "identity": identity,
             "playbackSource": "downloaded",
-            "localFileId": hit.file_id,
-            "representation": hit.representation,
+            "localFileId": file_id,
+            "representation": representation,
         }));
     }
 
@@ -510,7 +529,7 @@ async fn dispatch(state: &CoreState, request: Operation) -> Result<Value, String
             let mut page =
                 provider::search_with_qq_router(&state.client, &state.qq_search, &body).await?;
             covers::Covers::map_page(&mut page);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             state.downloads.register(&mut page);
             Ok(page)
         }
@@ -611,12 +630,12 @@ async fn dispatch(state: &CoreState, request: Operation) -> Result<Value, String
                 Scope::Lyrics => media_cache::ClearScope::Lyrics,
                 Scope::All => media_cache::ClearScope::All,
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             let clear = {
                 let downloads = state.downloads.clone();
                 move || downloads.clear_media_cache(scope)
             };
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "android")))]
             let clear = {
                 let cache = state.covers.1.clone().ok_or("capability_unsupported")?;
                 move || {
@@ -630,27 +649,27 @@ async fn dispatch(state: &CoreState, request: Operation) -> Result<Value, String
                 .map_err(|_| "file_io_error")??;
             Ok(Value::Null)
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadOptions(input) => Ok(state
             .downloads
             .options(&state.client, &input.checked()?)
             .await),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadCreate(input) => state
             .downloads
             .create(&state.client, &input.checked()?)
             .await
             .map(selection),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadsList => {
             let downloads = state.downloads.clone();
             tauri::async_runtime::spawn_blocking(move || downloads.poll())
                 .await
                 .map_err(|_| "download_history_unavailable")?
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadSettings => download_settings(state, None).await,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadNaming(input) => download_settings(state, Some(input.naming)).await,
         #[cfg(windows)]
         DownloadDirectory(input) => state.downloads.directory(input.action).await.map(selection),
@@ -813,12 +832,76 @@ async fn dispatch(state: &CoreState, request: Operation) -> Result<Value, String
             .await
             .map_err(|_| "local_library_unavailable")?
         }
+        #[cfg(target_os = "android")]
+        LibraryList | LibraryImport => {
+            let downloads = state.downloads.clone();
+            let storage = downloads.android.clone().ok_or("capability_unsupported")?;
+            let chosen = if matches!(request, LibraryImport) {
+                let (items, denied) = storage.choose().await?;
+                if items.is_empty() {
+                    return if denied > 0 {
+                        Err("saved_file_missing".into())
+                    } else {
+                        Ok(selection(Value::Null))
+                    };
+                }
+                Some((items, denied))
+            } else {
+                None
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                let _locked = storage.files.lock().unwrap();
+                downloads.access_history(|history| {
+                    if let Some((items, denied)) = chosen {
+                        let rejected = storage.import(history, items)? + denied as usize;
+                        let mut snapshot = storage.library(history)?;
+                        snapshot["rejected"] = json!(rejected);
+                        Ok(selection(snapshot))
+                    } else {
+                        storage.library(history)
+                    }
+                })
+            })
+            .await
+            .map_err(|_| "local_library_unavailable")?
+        }
+        #[cfg(target_os = "android")]
+        LibraryOpen(Id { ref id })
+        | LibraryRemove(Id { ref id })
+        | LibraryDelete(Id { ref id }) => {
+            let opening = matches!(request, LibraryOpen(_));
+            let delete = matches!(request, LibraryDelete(_));
+            let id = id.clone();
+            let downloads = state.downloads.clone();
+            let storage = downloads.android.clone().ok_or("capability_unsupported")?;
+            let (port, sessions) = (state.port, state.sessions.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                let _locked = storage.files.lock().unwrap();
+                downloads.access_history(|history| {
+                    if !opening {
+                        storage.remove(history, &sessions, &id, delete)?;
+                        return Ok(Value::Null);
+                    }
+                    let sound = storage.open_library(history, &id)?;
+                    let playback_id = sessions.insert_local_entry(
+                        None,
+                        crate::local_audio::LocalAudio::Android(sound.descriptor),
+                        sound.mime,
+                    );
+                    Ok(json!({"playbackId":playback_id,"streamUrl":format!(
+                        "http://127.0.0.1:{port}/api/playback/{playback_id}/stream"
+                    )}))
+                })
+            })
+            .await
+            .map_err(|_| "local_library_unavailable")?
+        }
         PlaybackOpen(input) => {
             let identity = input.identity.checked()?;
             let client = state.client.clone();
             let fallbacks = &state.fallbacks;
             open_track_playback(
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "android"))]
                 &state.downloads,
                 &state.sessions,
                 state.port,
@@ -827,20 +910,20 @@ async fn dispatch(state: &CoreState, request: Operation) -> Result<Value, String
             )
             .await
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadCancel(input) => {
             state
                 .downloads
                 .operate(&input.id, "cancel", &state.client)
                 .await
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadRetry(input) => state
             .downloads
             .operate(&input.id, "retry", &state.client)
             .await
             .map(selection),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         DownloadDismiss(input) => {
             state
                 .downloads

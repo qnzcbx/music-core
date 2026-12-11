@@ -1,3 +1,4 @@
+use crate::local_audio::LocalAudio;
 use crate::sessions::Sessions;
 use axum::{
     body::Body,
@@ -127,23 +128,32 @@ fn local_range(range: &str, size: u64) -> Option<(u64, u64)> {
 }
 
 async fn local_stream(
-    path: &std::path::Path,
+    audio: LocalAudio,
     mime: &str,
     method: Method,
     headers: HeaderMap,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
-        return StatusCode::GONE.into_response();
-    };
-    let Ok(metadata) = file.metadata().await else {
-        return StatusCode::GONE.into_response();
-    };
-    if !metadata.is_file() || metadata.len() == 0 || cancel.is_cancelled() {
+    if cancel.is_cancelled() {
         return StatusCode::GONE.into_response();
     }
-    let size = metadata.len();
+    let (size, path_file) = match &audio {
+        LocalAudio::Path(path) => {
+            let Ok(file) = tokio::fs::File::open(path).await else {
+                return StatusCode::GONE.into_response();
+            };
+            let Ok(metadata) = file.metadata().await else {
+                return StatusCode::GONE.into_response();
+            };
+            if !metadata.is_file() || metadata.len() == 0 {
+                return StatusCode::GONE.into_response();
+            }
+            (metadata.len(), Some(file))
+        }
+        #[cfg(target_os = "android")]
+        LocalAudio::Android(file) => (file.size, None),
+    };
     let mut response = Response::builder()
         .header("Accept-Ranges", "bytes")
         .header("Cache-Control", "no-store")
@@ -171,6 +181,41 @@ async fn local_stream(
     if method == Method::HEAD {
         return response.body(Body::empty()).unwrap();
     }
+    #[cfg(target_os = "android")]
+    if let LocalAudio::Android(file) = audio {
+        let chunks = futures_util::stream::try_unfold(
+            (file, start, length, cancel),
+            |(file, offset, remaining, cancel)| async move {
+                if remaining == 0 || cancel.is_cancelled() {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let reader = file.clone();
+                let mut buffer = vec![0; remaining.min(65536) as usize];
+                let read = tokio::task::spawn_blocking(move || {
+                    let count = reader.read_at(offset, &mut buffer)?;
+                    if count == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    buffer.truncate(count);
+                    Ok::<_, std::io::Error>(buffer)
+                });
+                let buffer = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    result = read => result.map_err(std::io::Error::other)??,
+                };
+                let length = buffer.len() as u64;
+                Ok(Some((
+                    buffer,
+                    (file, offset + length, remaining - length, cancel),
+                )))
+            },
+        );
+        return response.body(Body::from_stream(chunks)).unwrap();
+    }
+    let Some(mut file) = path_file else {
+        return StatusCode::GONE.into_response();
+    };
     if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::GONE.into_response();
     }
@@ -201,8 +246,8 @@ async fn stream(
     let Some(session) = state.sessions.get(&id) else {
         return StatusCode::GONE.into_response();
     };
-    if let Some((path, mime)) = session.local {
-        return local_stream(&path, mime, method, headers, session.cancel).await;
+    if let Some((audio, mime)) = session.local {
+        return local_stream(audio, mime, method, headers, session.cancel).await;
     }
     let mut request = state
         .client

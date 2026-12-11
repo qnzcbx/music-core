@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { supportsDownloads } from '../platform/native';
+import { isAndroid, supportsDownloads, supportsLocalLibrary } from '../platform/native';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useCoreClient } from '../composables/useCoreClient';
 import DesktopLocalLibrary from '../components/download/DesktopLocalLibrary.vue';
@@ -19,7 +19,7 @@ import {
 import type { SavedDownloadFile } from '../types/core';
 import { queueKey } from '../utils/player-queue';
 const { downloads, player } = useCoreClient();
-const tab = ref<'local' | 'files' | 'tasks'>(downloads.desktopMode ? 'local' : 'files');
+const tab = ref<'local' | 'files' | 'tasks'>(supportsLocalLibrary ? 'local' : 'files');
 const tasks = computed(() => [...downloads.tasks.value].sort((a, b) => b.createdAt - a.createdAt));
 function taskFor(file: SavedDownloadFile) {
   return tasks.value.find(
@@ -76,7 +76,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <section v-if="!supportsDownloads" class="downloads-view">
+  <section v-if="!supportsDownloads && !supportsLocalLibrary" class="downloads-view">
     <header class="downloads-heading">
       <h1 class="page-title">下载</h1>
     </header>
@@ -85,10 +85,10 @@ onMounted(() => {
   <section v-else class="downloads-view">
     <header class="downloads-heading">
       <h1 class="page-title">
-        {{ downloads.desktopMode || downloads.localMode.value ? '本地和下载' : '下载任务' }}
+        {{ supportsLocalLibrary || downloads.localMode.value ? '本地和下载' : '下载任务' }}
       </h1>
       <button
-        v-if="!downloads.desktopMode"
+        v-if="supportsDownloads && !downloads.desktopMode"
         class="refresh-downloads"
         aria-label="刷新下载列表"
         title="刷新下载列表"
@@ -99,13 +99,13 @@ onMounted(() => {
       </button>
     </header>
     <div
-      v-if="downloads.desktopMode || downloads.localMode.value"
+      v-if="supportsLocalLibrary || downloads.localMode.value"
       class="download-tabs"
       role="tablist"
       aria-label="下载分类"
     >
       <button
-        v-if="downloads.desktopMode"
+        v-if="supportsLocalLibrary"
         role="tab"
         :aria-selected="tab === 'local'"
         @click="tab = 'local'"
@@ -113,6 +113,7 @@ onMounted(() => {
         本地歌曲
       </button>
       <button
+        v-if="supportsDownloads"
         role="tab"
         :aria-selected="tab === 'files'"
         @click="tab = 'files'"
@@ -120,6 +121,7 @@ onMounted(() => {
         下载歌曲
       </button>
       <button
+        v-if="supportsDownloads"
         role="tab"
         :aria-selected="tab === 'tasks'"
         @click="tab = 'tasks'"
@@ -152,7 +154,7 @@ onMounted(() => {
       <p v-if="queueNotice" role="status">{{ queueNotice }}</p>
     </template>
     <div
-      v-if="!downloads.desktopMode || tab === 'tasks'"
+      v-if="supportsDownloads && (!supportsLocalLibrary || tab === 'tasks')"
       class="download-columns"
       :class="{ 'saved-columns': downloads.localMode.value && tab === 'files' }"
       aria-hidden="true"
@@ -160,7 +162,7 @@ onMounted(() => {
       <span>歌曲 / 歌手</span><span>大小</span><span>状态</span><span>操作</span>
     </div>
     <DesktopLocalLibrary
-      v-if="downloads.desktopMode && tab !== 'tasks'"
+      v-if="supportsLocalLibrary && tab !== 'tasks'"
       :tab="tab"
     />
     <template v-else-if="downloads.localMode.value && tab === 'files'">

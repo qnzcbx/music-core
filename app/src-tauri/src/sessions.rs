@@ -1,3 +1,4 @@
+use crate::local_audio::LocalAudio;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -13,7 +14,7 @@ pub struct Session {
     pub route: Option<String>,
     pub created: Instant,
     pub expires: Instant,
-    pub local: Option<(std::path::PathBuf, &'static str)>,
+    pub local: Option<(LocalAudio, &'static str)>,
     pub cancel: CancellationToken,
 }
 
@@ -96,7 +97,7 @@ impl Sessions {
             })
     }
     pub fn insert_local(&self, path: std::path::PathBuf, mime: &'static str) -> String {
-        self.insert_local_entry(None, path, mime)
+        self.insert_local_entry(None, LocalAudio::Path(path), mime)
     }
     pub fn insert_track_local(
         &self,
@@ -104,12 +105,12 @@ impl Sessions {
         path: std::path::PathBuf,
         mime: &'static str,
     ) -> String {
-        self.insert_local_entry(Some(identity), path, mime)
+        self.insert_local_entry(Some(identity), LocalAudio::Path(path), mime)
     }
-    fn insert_local_entry(
+    pub(crate) fn insert_local_entry(
         &self,
         identity: Option<serde_json::Value>,
-        path: std::path::PathBuf,
+        audio: LocalAudio,
         mime: &'static str,
     ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -137,7 +138,7 @@ impl Sessions {
                 identity,
                 route,
                 created: now,
-                local: Some((path, mime)),
+                local: Some((audio, mime)),
                 expires: now,
                 cancel: CancellationToken::new(),
             },
@@ -161,6 +162,17 @@ impl Sessions {
         if let Some(session) = self.0.lock().unwrap().remove(id) {
             session.cancel.cancel();
         }
+    }
+    #[cfg(target_os = "android")]
+    pub(crate) fn close_android_file(&self, key: &str) {
+        self.0.lock().unwrap().retain(|_, session| {
+            let matches =
+                matches!(&session.local, Some((LocalAudio::Android(file), _)) if file.key == key);
+            if matches {
+                session.cancel.cancel();
+            }
+            !matches
+        });
     }
     pub fn close_all(&self) {
         for (_, session) in self.0.lock().unwrap().drain() {

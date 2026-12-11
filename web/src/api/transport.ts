@@ -44,6 +44,7 @@ type NativePayloads = {
   libraryOpen: Id;
   libraryReveal: Id;
   libraryRemove: Id;
+  libraryDelete: Id;
   recyclePrepare: Id & { pathHint?: string };
   recycleCancel: Token;
   recycleExecute: Token;

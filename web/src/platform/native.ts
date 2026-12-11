@@ -9,6 +9,8 @@ export const bridge = typeof window === 'undefined'
 export const isNativeHost = !!bridge;
 // 启动时先读取 Rust 宿主，窗口大小只负责响应式布局。
 export let isDesktop = false;
+export let isAndroid = false;
+export let supportsLocalLibrary = false;
 export let supportsDownloads = !isNativeHost;
 
 export type NativePlatform = {
@@ -16,6 +18,7 @@ export type NativePlatform = {
   window: string;
   mediaPort: number;
   downloads: boolean;
+  localLibrary?: boolean;
   tray: boolean;
   desktopLyrics: boolean;
   recycle: boolean;
@@ -29,7 +32,9 @@ export function nativePlatform() {
   if (!bridge) return Promise.reject(new Error('原生宿主不可用'));
   return platform ??= bridge.core.invoke<NativePlatform>('native_platform').then((state) => {
     isDesktop = ['windows', 'macos', 'linux'].includes(state.os);
+    isAndroid = state.os === 'android';
     supportsDownloads = state.downloads === true;
+    supportsLocalLibrary = state.localLibrary === true || (isDesktop && supportsDownloads);
     return state;
   }).catch((error) => {
     platform = undefined;

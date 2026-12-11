@@ -34,6 +34,7 @@ struct Recording {
     artist: String,
     duration: f64,
 }
+#[cfg(windows)]
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DirectoryAction { Choose, Reset, Open }
@@ -46,6 +47,8 @@ struct Job {
     cancel: CancellationToken,
     owns_part: bool,
     owns_output: bool,
+    #[cfg(target_os = "android")]
+    committing: bool,
 }
 // 沿用当前界面使用的命名枚举与默认值。
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -99,11 +102,15 @@ fn suggested_name(recording: &Recording, naming: Naming) -> String {
         });
     format!("{}{clean}.mp3", if reserved { "_" } else { "" })
 }
+#[cfg(windows)]
 type QualityCacheKey = (PathBuf, u64, Option<SystemTime>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct DownloadedPlayback {
+    #[cfg(windows)]
     pub path: PathBuf,
+    #[cfg(target_os = "android")]
+    pub descriptor: crate::local_audio::Descriptor,
     pub mime: &'static str,
     pub file_id: String,
     pub representation: Value,
@@ -119,7 +126,12 @@ pub struct Downloads {
     history: Option<Arc<Mutex<crate::download_history::History>>>,
     pub media_covers: crate::covers::Covers,
     pub sessions: Option<crate::sessions::Sessions>,
+    #[cfg(windows)]
     local_quality_cache: Arc<Mutex<HashMap<QualityCacheKey, Option<Value>>>>,
+    #[cfg(target_os = "android")]
+    pub(crate) android: Option<crate::android_storage::AndroidStorage>,
+    #[cfg(target_os = "android")]
+    android_ready: Arc<std::sync::OnceLock<Result<(), String>>>,
 }
 fn key(identity: &Value) -> String {
     format!(
@@ -210,6 +222,7 @@ pub fn inspect(path: &Path, expected: f64) -> Result<Value, String> {
         json!({"container":"mpeg-audio","codec":"mp3","bitrateBps":128000,"sampleRateHz":rate,"lossless":false,"sizeBytes":size,"providerQualityId":"standard"}),
     )
 }
+#[cfg(windows)]
 pub fn publish(part: &Path, target: &Path) -> Result<(), String> {
     // 同盘硬链接是无覆盖的原子发布，目标在任何时刻都不暴露半成品。
     std::fs::hard_link(part, target).map_err(|e| {
@@ -221,6 +234,7 @@ pub fn publish(part: &Path, target: &Path) -> Result<(), String> {
     })?;
     Ok(())
 }
+#[cfg(windows)]
 pub fn reveal_file(path: &Path) -> Result<(), String> {
     std::process::Command::new("explorer.exe")
         .arg("/select,")
@@ -572,7 +586,73 @@ fn full_response_size(
         Err("upstream_invalid_response".into())
     }
 }
+fn quality_rank(rep: &Value, saved_at: u64, index: usize) -> (u8, u64, u64, u64, usize) {
+    let lossless = rep["lossless"] == true;
+    let bitrate = rep["bitrateBps"].as_u64().unwrap_or(0);
+    let sample_rate = rep["sampleRateHz"].as_u64().unwrap_or(0);
+    let tier = if lossless {
+        3u8
+    } else if crate::download_media::satisfies(&rep, "high") {
+        2u8
+    } else if crate::download_media::satisfies(&rep, "standard") {
+        1u8
+    } else {
+        0u8
+    };
+    let primary_metric = if lossless { sample_rate } else { bitrate };
+    let secondary_metric = if lossless { 0 } else { sample_rate };
+    // 品质优先级：已验证无损 > 已验证高品质有损 > 已验证标准有损 > 最近保存 > 数据库最新记录。
+    (
+        tier,
+        primary_metric,
+        secondary_metric,
+        saved_at,
+        usize::MAX - index,
+    )
+}
+
 impl Downloads {
+    #[cfg(target_os = "android")]
+    pub(crate) fn initialize_android(&self) -> Result<(), String> {
+        self.android_ready
+            .get_or_init(|| {
+                let storage = self.android.as_ref().ok_or("capability_unsupported")?;
+                self.access_history(|history| storage.recover(history))
+            })
+            .clone()
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn preferred_downloaded_playback(
+        &self,
+        identity: &Value,
+    ) -> Option<DownloadedPlayback> {
+        let storage = self.android.as_ref()?;
+        let (provider, platform) = common::identity(identity)?;
+        let (records, _) = self
+            .access_history(|history| history.for_track(provider, platform))
+            .ok()?;
+        records
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let audio = storage.open_download(&row).ok()?;
+                let rank = quality_rank(&audio.representation, row.saved_at, index);
+                Some((
+                    rank,
+                    DownloadedPlayback {
+                        file_id: audio.descriptor.key.clone(),
+                        descriptor: audio.descriptor,
+                        representation: audio.representation,
+                        mime: audio.mime,
+                    },
+                ))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, hit)| hit)
+    }
+
+    #[cfg(windows)]
     fn inspect_downloaded_quality(
         &self,
         canonical: &Path,
@@ -593,6 +673,7 @@ impl Downloads {
     }
 
     /// 依据正式 TrackIdentity 优先挑选最佳可播放的已发布下载成品；严禁按歌名/文件名模糊匹配。
+    #[cfg(windows)]
     pub(crate) fn preferred_downloaded_playback(
         &self,
         identity: &Value,
@@ -657,28 +738,7 @@ impl Downloads {
                 Some("m4a") => "audio/mp4",
                 _ => continue,
             };
-            let lossless = rep["lossless"] == true;
-            let bitrate = rep["bitrateBps"].as_u64().unwrap_or(0);
-            let sample_rate = rep["sampleRateHz"].as_u64().unwrap_or(0);
-            let tier = if lossless {
-                3u8
-            } else if crate::download_media::satisfies(&rep, "high") {
-                2u8
-            } else if crate::download_media::satisfies(&rep, "standard") {
-                1u8
-            } else {
-                0u8
-            };
-            let primary_metric = if lossless { sample_rate } else { bitrate };
-            let secondary_metric = if lossless { 0 } else { sample_rate };
-            // 品质优先级：已验证无损 > 已验证高品质有损 > 已验证标准有损 > 最近保存 > 数据库最新记录。
-            let rank = (
-                tier,
-                primary_metric,
-                secondary_metric,
-                record.saved_at,
-                usize::MAX - idx,
-            );
+            let rank = quality_rank(&rep, record.saved_at, idx);
             let candidate = DownloadedPlayback {
                 path: canonical,
                 mime,
@@ -711,14 +771,21 @@ impl Downloads {
     pub fn clear_media_cache(&self, scope: crate::media_cache::ClearScope) -> Result<(), String> {
         let cache = self.media_covers.1.as_ref().ok_or("媒体缓存不可用")?;
         self.access_history(|history| {
+            #[cfg(windows)]
             let mut existence = HashMap::new();
             let live = history
                 .list()?
                 .into_iter()
                 .filter_map(|row| {
+                    #[cfg(windows)]
                     let available = *existence
                         .entry(row.path.clone())
                         .or_insert_with(|| row.path.is_file());
+                    #[cfg(target_os = "android")]
+                    let available = self
+                        .android
+                        .as_ref()
+                        .is_some_and(|storage| storage.open_download(&row).is_ok());
                     available.then_some(row.id)
                 })
                 .collect::<Vec<_>>();
@@ -788,6 +855,7 @@ impl Downloads {
         })
     }
 
+    #[cfg(windows)]
     pub async fn directory(&self, action: DirectoryAction) -> Result<Value, String> {
         let manager = self.clone();
         let current = tokio::task::spawn_blocking(move || {
@@ -828,6 +896,13 @@ impl Downloads {
     }
 
     fn automatic_target(&self, name: &str) -> Result<PathBuf, String> {
+        #[cfg(target_os = "android")]
+        let directory = self
+            .android
+            .as_ref()
+            .ok_or("capability_unsupported")?
+            .temp_dir();
+        #[cfg(windows)]
         let directory = self
             .history
             .as_ref()
@@ -866,6 +941,7 @@ impl Downloads {
         Err("file_exists".into())
     }
 
+    #[cfg(windows)]
     async fn record_saved(
         &self,
         id: &str,
@@ -923,7 +999,16 @@ impl Downloads {
                 }).map_err(|_| "file_io_error")?;
             }
             let (custom, naming) = history.settings()?;
+            #[cfg(target_os = "android")]
+            let _ = custom;
+            #[cfg(target_os = "android")]
+            return Ok(json!({
+                "mode":"desktop","naming":naming,"canManage":false,"deploymentLocked":false,"error":null,
+                "directory":"Music/拾音","defaultDirectory":"Music/拾音","usingDefaultDirectory":true
+            }));
+            #[cfg(windows)]
             let default = history.default_directory();
+            #[cfg(windows)]
             Ok(json!({
                 "mode":"desktop", "naming":naming, "canManage":false, "deploymentLocked":false, "error":null,
                 "directory":custom.as_deref().unwrap_or(default), "defaultDirectory":default,
@@ -1039,7 +1124,12 @@ impl Downloads {
             let saved = history
                 .list()?
                 .into_iter()
-                .filter(|row| row.path.is_file())
+                .filter(|row| {
+                    #[cfg(windows)]
+                    return row.path.is_file();
+                    #[cfg(target_os = "android")]
+                    return row.location.is_some();
+                })
                 .map(|row| json!({"id": row.id, "identity": row.identity}))
                 .collect::<Vec<_>>();
             Ok(json!({"tasks":tasks,"saved":saved}))
@@ -1058,6 +1148,24 @@ impl Downloads {
     }
     pub async fn create(&self, client: &reqwest::Client, body: &Value) -> Result<Value, String> {
         self.check_open()?;
+        #[cfg(target_os = "android")]
+        {
+            let manager = self.clone();
+            tokio::task::spawn_blocking(move || manager.initialize_android())
+                .await
+                .map_err(|_| "file_io_error")??;
+            if self
+                .android
+                .as_ref()
+                .is_none_or(|storage| !storage.public_downloads())
+                || body["saveAs"] == true
+                || body["outputMode"]
+                    .as_str()
+                    .is_some_and(|mode| mode != "original")
+            {
+                return Err("capability_unsupported".into());
+            }
+        }
         let mut recording = self.recording(body)?;
         let rep = tokio::select! {
             biased;
@@ -1087,12 +1195,14 @@ impl Downloads {
             .to_owned()
             + "."
             + extension;
+        #[cfg(windows)]
         let save_as = body
             .get("saveAs")
             .map(|v| v.as_bool().ok_or("invalid_input"))
             .transpose()?
             .unwrap_or(false);
         self.check_open()?;
+        #[cfg(windows)]
         let target = if save_as {
             let mut picker = rfd::AsyncFileDialog::new()
                 .set_title("另存为音频")
@@ -1121,6 +1231,13 @@ impl Downloads {
                 .await
                 .map_err(|_| "download_history_unavailable")??
         };
+        #[cfg(target_os = "android")]
+        let target = {
+            let manager = self.clone();
+            tokio::task::spawn_blocking(move || manager.automatic_target(&name))
+                .await
+                .map_err(|_| "download_history_unavailable")??
+        };
         self.start_mode(recording, target, client.clone(), mode)
     }
 
@@ -1132,6 +1249,9 @@ impl Downloads {
     }
 
     fn converter_available(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return false;
+        #[cfg(windows)]
         self.tools_dir
             .as_ref()
             .is_some_and(|dir| crate::transcode::available(dir))
@@ -1192,6 +1312,8 @@ impl Downloads {
                     cancel: cancel.clone(),
                     owns_part: false,
                     owns_output: false,
+                    #[cfg(target_os = "android")]
+                    committing: false,
                 },
             );
         }
@@ -1278,7 +1400,7 @@ impl Downloads {
                 "status": if cleanup_failed { "failed" } else { "completed" },
                 "phase": "completed",
                 "errorCode": if cleanup_failed { Some("saved_temporary_cleanup_failed") } else { None },
-                "filename": target.file_name().and_then(|s| s.to_str()),
+                "filename": rep["publishedName"].as_str().or_else(|| target.file_name().and_then(|s| s.to_str())),
                 "format": rep["extension"].as_str().unwrap_or("mp3"), "route":rep["route"], "actualMedia": rep,
                 "finalSizeBytes": rep["sizeBytes"], "progress": 1,
             }),
@@ -1448,6 +1570,7 @@ impl Downloads {
             return Err("cancelled".into());
         }
         validate_source_codec(r.expected_flac, &mode, &rep)?;
+        #[cfg(windows)]
         if mode != "original" {
             if rep["codec"] != "flac" {
                 return Err("source_verification_failed".into());
@@ -1519,9 +1642,67 @@ impl Downloads {
             return Err("source_verification_failed".into());
         }
         // 校验与无覆盖发布之间没有 await；取消不会留下未登记的正式文件。
-        self.publish_if_active(id, part, target)?;
-        self.record_saved(id, target, &rep, false).await?;
-        Ok(rep)
+        #[cfg(windows)]
+        {
+            self.publish_if_active(id, part, target)?;
+            self.record_saved(id, target, &rep, false).await?;
+            Ok(rep)
+        }
+        #[cfg(target_os = "android")]
+        {
+            let storage = self.android.clone().ok_or("capability_unsupported")?;
+            let name = target
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or("invalid_input")?
+                .to_owned();
+            let part = part.to_owned();
+            let id = id.to_owned();
+            let worker_id = id.clone();
+            let manager = self.clone();
+            let entry = crate::android_publish::Entry {
+                id: id.clone(),
+                uri: None,
+                birth: None,
+                record: crate::android_publish::Record {
+                    identity: r.identity.clone(),
+                    title: r.title.clone(),
+                    artist: r.artist.clone(),
+                    format: extension.into(),
+                    size: rep["sizeBytes"]
+                        .as_u64()
+                        .ok_or("source_verification_failed")?,
+                    saved_at: now(),
+                },
+            };
+            self.update(&id, json!({"phase":"publishing"}));
+            let actual = tokio::task::spawn_blocking(move || {
+                storage.publish(
+                    entry,
+                    &part,
+                    &name,
+                    &cancel,
+                    || {
+                        let mut jobs = manager.jobs.lock().unwrap();
+                        let job = jobs.get_mut(&worker_id).ok_or("track_not_found")?;
+                        if manager.closing.is_cancelled() || job.cancel.is_cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        job.committing = true;
+                        Ok(())
+                    },
+                    |entry, uri| {
+                        manager.access_history(|history| storage.record(history, entry, uri))
+                    },
+                )
+            })
+            .await
+            .map_err(|_| "file_io_error")??;
+            self.update(&id, json!({"savedId":id}));
+            let mut rep = rep;
+            rep["publishedName"] = json!(actual);
+            Ok(rep)
+        }
     }
     async fn discard_failed_job(&self, id: &str) -> Result<(), String> {
         let job = {
@@ -1563,6 +1744,10 @@ impl Downloads {
                         job.public["status"].as_str(),
                         Some("resolving" | "downloading")
                     ) {
+                        #[cfg(target_os = "android")]
+                        if job.committing {
+                            return Ok(job.public.clone());
+                        }
                         job.cancel.cancel();
                     }
                     return Ok(job.public.clone());
@@ -1583,6 +1768,7 @@ impl Downloads {
         let _ = self.discard_failed_job(id).await;
         Ok(result)
     }
+    #[cfg(windows)]
     fn publish_if_active(&self, id: &str, part: &Path, target: &Path) -> Result<(), String> {
         // 取消、退出与硬链接发布共用任务锁。发布成功后登记和收尾不再响应取消。
         let jobs = self.jobs.lock().unwrap();
@@ -1592,6 +1778,7 @@ impl Downloads {
         publish(part, target)
     }
 
+    #[cfg(windows)]
     async fn save_failed_original(
         &self,
         id: &str,
@@ -1745,9 +1932,8 @@ mod tests {
         let rep_aac_96 = json!({"codec": "aac", "bitrateBps": 96_000, "lossless": false});
         let rep_mp3_320 = json!({"codec": "mp3", "bitrateBps": 320_000, "lossless": false});
         let rep_flac = json!({"codec": "flac", "lossless": true});
-        let is_high = |item: &(&'static str, Value)| {
-            crate::download_media::satisfies(&item.1, "high")
-        };
+        let is_high =
+            |item: &(&'static str, Value)| crate::download_media::satisfies(&item.1, "high");
 
         // 1. 当前播放版本为高品质（320k MP3）或无损（FLAC）时直接复用，不调用高品质/标准品质
         for (label, rep) in [("active_high", rep_mp3_320.clone()), ("active_lossless", rep_flac.clone())] {
@@ -1826,15 +2012,18 @@ mod tests {
         let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let t5 = tiers.clone();
         let high_rep = rep_mp3_320.clone();
-        let chosen = select_auto_with::<(&'static str, Value), fn() -> std::future::Ready<Result<(&'static str, Value), String>>, _, _, _, _>(
-            None,
-            is_high,
-            move |tier| {
-                t5.lock().unwrap().push(tier);
-                let high_rep = high_rep.clone();
-                async move { Ok((tier, high_rep)) }
-            },
-        )
+        let chosen = select_auto_with::<
+            (&'static str, Value),
+            fn() -> std::future::Ready<Result<(&'static str, Value), String>>,
+            _,
+            _,
+            _,
+            _,
+        >(None, is_high, move |tier| {
+            t5.lock().unwrap().push(tier);
+            let high_rep = high_rep.clone();
+            async move { Ok((tier, high_rep)) }
+        })
         .await
         .unwrap();
         assert_eq!(chosen.0, "high");
@@ -1868,14 +2057,17 @@ mod tests {
         for stop_err in ["access_denied", "preview_only", "encrypted_media"] {
             let tiers = Arc::new(Mutex::new(Vec::<&'static str>::new()));
             let t7 = tiers.clone();
-            let err = select_auto_with::<(&'static str, Value), fn() -> std::future::Ready<Result<(&'static str, Value), String>>, _, _, _, _>(
-                None,
-                is_high,
-                move |tier| {
-                    t7.lock().unwrap().push(tier);
-                    async move { Err(stop_err.into()) }
-                },
-            )
+            let err = select_auto_with::<
+                (&'static str, Value),
+                fn() -> std::future::Ready<Result<(&'static str, Value), String>>,
+                _,
+                _,
+                _,
+                _,
+            >(None, is_high, move |tier| {
+                t7.lock().unwrap().push(tier);
+                async move { Err(stop_err.into()) }
+            })
             .await
             .unwrap_err();
             assert_eq!(err, stop_err);

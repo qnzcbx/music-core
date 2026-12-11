@@ -13,22 +13,28 @@ pub struct SavedDownload {
     pub identity: Value,
     pub title: String,
     pub artist: String,
+    #[cfg(windows)]
     pub path: PathBuf,
+    #[cfg(target_os = "android")]
+    #[serde(skip_serializing, skip_deserializing)]
+    pub location: Option<crate::android_storage::Locator>,
+    #[cfg(target_os = "android")]
+    #[serde(skip)]
+    pub storage_key: String,
     pub format: String,
     pub size_bytes: u64,
     pub saved_at: u64,
     pub source_preserved: bool,
 }
 
-use crate::{
-    local_library,
-    storage::{self, Database},
-};
+#[cfg(windows)]
+use crate::local_library;
+use crate::storage::{self, Database};
 use rusqlite::{params, Connection, Transaction};
 
 const UNAVAILABLE: &str = "download_history_unavailable";
 const RECORDS: &str = "SELECT d.download_id,d.provider_id,d.platform_id,d.title,d.artist,
-    f.path,d.format,d.size_bytes,d.saved_at,d.source_preserved
+    f.path,d.format,d.size_bytes,d.saved_at,d.source_preserved,f.stored_path_key
     FROM downloads d JOIN local_files f ON f.file_id=d.file_id";
 
 pub struct History {
@@ -44,7 +50,12 @@ fn read_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedDownload> {
         identity: serde_json::json!({"providerId":row.get::<_, String>(1)?, "platformId":row.get::<_, String>(2)?}),
         title: row.get(3)?,
         artist: row.get(4)?,
+        #[cfg(windows)]
         path: PathBuf::from(row.get::<_, String>(5)?),
+        #[cfg(target_os = "android")]
+        location: crate::android_storage::Locator::decode(&row.get::<_, String>(5)?),
+        #[cfg(target_os = "android")]
+        storage_key: row.get(10)?,
         format: row.get(6)?,
         size_bytes: row.get(7)?,
         saved_at: row.get(8)?,
@@ -150,6 +161,7 @@ impl History {
         })
     }
 
+    #[cfg(windows)]
     pub fn add(&mut self, record: SavedDownload) -> Result<(), String> {
         // 保留发布后校验，实例身份仅归删除计划所有。
         let metadata = std::fs::metadata(&record.path).map_err(|_| "file_io_error")?;
@@ -170,6 +182,37 @@ impl History {
                         record.format,record.size_bytes,record.saved_at,record.source_preserved],
             )?;
             tx.execute("DELETE FROM excluded_files WHERE song_id=?1", [song_id])?;
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn add_android(
+        &mut self,
+        entry: &crate::android_publish::Entry,
+        location: &crate::android_storage::Locator,
+        key: &str,
+    ) -> Result<(), String> {
+        let path = location.encode()?;
+        let record = &entry.record;
+        let (provider, platform) =
+            crate::provider::common::identity(&record.identity).ok_or("invalid_input")?;
+        self.transact(|tx| {
+            let file_id = storage::file_id(tx, &path, key)?;
+            let inserted = tx.execute(
+                "INSERT INTO downloads(download_id,file_id,provider_id,platform_id,title,artist,format,size_bytes,saved_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(download_id) DO NOTHING",
+                params![entry.id,file_id,provider,platform,record.title,record.artist,
+                        record.format,record.size,record.saved_at],
+            )?;
+            if inserted == 0 {
+                let matches: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM downloads WHERE download_id=?1 AND file_id=?2
+                      AND provider_id=?3 AND platform_id=?4 AND size_bytes=?5 AND format=?6)",
+                    params![entry.id,file_id,provider,platform,record.size,record.format], |row| row.get(0),
+                )?;
+                if !matches { return Err(rusqlite::Error::InvalidQuery); }
+            }
             Ok(())
         })
     }
@@ -281,6 +324,7 @@ impl History {
             || self.transact(|_| Ok(())).is_ok()
     }
 
+    #[cfg(windows)]
     pub fn remove_song(&mut self, path: &Path, id: &str) -> Result<(), String> {
         if local_library::path_key(path) != id || self.is_excluded(id)? {
             return Err("track_not_found".into());
@@ -308,7 +352,7 @@ impl History {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     fn record(path: PathBuf, fallback: bool) -> SavedDownload {

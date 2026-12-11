@@ -24,13 +24,17 @@ import { librarySong } from '../../utils/library-songs';
 import { ApiError } from '../../api/http';
 import { invokeCore } from '../../api/transport';
 import { nativeCapabilities } from '../../platform/window';
+import { isAndroid } from '../../platform/native';
 import { useCoreClient } from '../../composables/useCoreClient';
 import { formatDownloadBytes } from '../../utils/download-display';
 
 export type DesktopSong = {
   id: string;
   recordId?: string;
-  path: string;
+  path?: string;
+  filename?: string;
+  canDelete?: boolean;
+  actualMedia?: { bitrateBps?: number; lossless?: boolean } | null;
   title: string;
   artist: string;
   format: string;
@@ -67,7 +71,7 @@ function cancelConfirmation() {
 onScopeDispose(cancelConfirmation);
 
 function filename(song: DesktopSong) {
-  return song.path.split(/[\\/]/).pop() || song.path;
+  return song.filename || song.path?.split(/[\\/]/).pop() || song.title;
 }
 function title(song: DesktopSong) {
   return song.title.trim() || filename(song).replace(/\.[^.]+$/, '');
@@ -128,7 +132,7 @@ async function confirmRemoval(song: DesktopSong) {
 async function remove() {
   const song = removal.value;
   const plan = recyclePlan.value;
-  if (!song || removing.value || (deleteFile.value && !plan)) return;
+  if (!song || removing.value || (deleteFile.value && !isAndroid && !plan)) return;
   removing.value = true;
   removeError.value = '';
   error.value = '';
@@ -141,6 +145,9 @@ async function remove() {
       if (!result.historySaved) {
         error.value = '文件已移至系统回收站，曲库记录暂未保存。重新加载曲库将重试保存。';
       }
+    } else if (deleteFile.value && isAndroid && song.canDelete) {
+      restorePlayback = await player.releaseLocalForRecycle(song.id);
+      await invokeCore({ op: 'libraryDelete', payload: { id: song.id } }, { mutation: true });
     } else {
       cancelConfirmation();
       await invokeCore({ op: 'libraryRemove', payload: { id: song.id } }, { mutation: true });
@@ -301,6 +308,7 @@ async function remove() {
                 align="end"
               >
                 <DropdownMenuItem
+                  v-if="!isAndroid"
                   data-slot="dropdown-menu-item"
                   @select="reveal(song)"
                 >
@@ -347,8 +355,14 @@ async function remove() {
         <dl class="file-details">
           <dt>文件名</dt>
           <dd>{{ filename(detailSong) }}</dd>
-          <dt>完整路径</dt>
-          <dd>{{ displayPath(detailSong.path) }}</dd>
+          <template v-if="detailSong.path">
+            <dt>完整路径</dt>
+            <dd>{{ displayPath(detailSong.path) }}</dd>
+          </template>
+          <template v-if="detailSong.actualMedia">
+            <dt>实测品质</dt>
+            <dd>{{ detailSong.actualMedia.lossless ? '无损' : detailSong.actualMedia.bitrateBps ? `${Math.round(detailSong.actualMedia.bitrateBps / 1000)} kbps` : '—' }}</dd>
+          </template>
           <template v-if="detailSong.savedAt != null">
             <dt>保存时间</dt>
             <dd>{{ new Date(detailSong.savedAt).toLocaleString() }}</dd>
@@ -390,14 +404,14 @@ async function remove() {
             <input
               v-model="deleteFile"
               type="checkbox"
-              :disabled="removing || !nativeCapabilities?.recycle"
+              :disabled="removing || (isAndroid ? !removal?.canDelete : !nativeCapabilities?.recycle)"
             />
             同时删除本地文件
           </label>
           <p>
             {{
               deleteFile
-                ? '本地文件将移至系统回收站。'
+                ? (isAndroid ? '将从手机永久删除此下载文件。' : '本地文件将移至系统回收站。')
                 : '仅从曲库移除，保留本地文件。'
             }}
           </p>
@@ -411,7 +425,7 @@ async function remove() {
             <AlertDialogCancel :disabled="removing">取消</AlertDialogCancel>
             <button
               type="button"
-              :disabled="removing || (deleteFile && (preparing || !recyclePlan))"
+              :disabled="removing || (!isAndroid && deleteFile && (preparing || !recyclePlan))"
               @click="remove"
             >
               {{ removing ? '正在删除…' : '删除' }}
